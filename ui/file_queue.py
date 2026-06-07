@@ -1,0 +1,315 @@
+"""File queue panel with drag-and-drop, per-file progress and duration."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Signal, Qt, QUrl
+from PySide6.QtWidgets import (
+    QVBoxLayout, QHBoxLayout, QWidget, QPushButton,
+    QListWidget, QListWidgetItem, QFileDialog, QLabel, QProgressBar,
+)
+
+from transcribe import SUPPORTED_EXTENSIONS
+
+try:
+    from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+    _PROBE_AVAILABLE = True
+except Exception:  # pragma: no cover
+    _PROBE_AVAILABLE = False
+
+
+class FileStatus:
+    PENDING = "В очереди"
+    PROCESSING = "Обработка..."
+    DONE = "Готово"
+    ERROR = "Ошибка"
+
+
+_STATUS_ICONS = {
+    FileStatus.PENDING: "•",
+    FileStatus.PROCESSING: "▶",
+    FileStatus.DONE: "✓",
+    FileStatus.ERROR: "✗",
+}
+_STATUS_COLORS = {
+    FileStatus.PENDING: "#6c7086",
+    FileStatus.PROCESSING: "#89b4fa",
+    FileStatus.DONE: "#a6e3a1",
+    FileStatus.ERROR: "#f38ba8",
+}
+
+
+def _fmt_dur(seconds: float) -> str:
+    s = int(seconds)
+    m, s = divmod(s, 60)
+    if m >= 60:
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+class _FileRow(QWidget):
+    """Row widget: status dot, file name, duration, inline progress bar."""
+
+    def __init__(self, name: str, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(3)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self._icon = QLabel(_STATUS_ICONS[FileStatus.PENDING])
+        self._icon.setFixedWidth(14)
+        self._icon.setStyleSheet(f"color: {_STATUS_COLORS[FileStatus.PENDING]};")
+        top.addWidget(self._icon)
+
+        self._name = QLabel(name)
+        self._name.setToolTip(name)
+        top.addWidget(self._name, stretch=1)
+
+        self._dur = QLabel("")
+        self._dur.setObjectName("subtext")
+        top.addWidget(self._dur)
+        layout.addLayout(top)
+
+        self._bar = QProgressBar()
+        self._bar.setRange(0, 100)
+        self._bar.setValue(0)
+        self._bar.setFixedHeight(4)
+        self._bar.setTextVisible(False)
+        self._bar.setVisible(False)
+        layout.addWidget(self._bar)
+
+    def set_status(self, status: str):
+        self._icon.setText(_STATUS_ICONS.get(status, "•"))
+        self._icon.setStyleSheet(f"color: {_STATUS_COLORS.get(status, '#6c7086')};")
+        if status == FileStatus.PROCESSING:
+            self._bar.setVisible(True)
+        elif status == FileStatus.PENDING:
+            self._bar.setVisible(False)
+            self._bar.setValue(0)
+        else:
+            self._bar.setVisible(False)
+
+    def set_progress(self, frac: float):
+        self._bar.setVisible(True)
+        self._bar.setValue(int(max(0.0, min(1.0, frac)) * 100))
+
+    def set_duration(self, seconds: float):
+        if seconds > 0:
+            self._dur.setText(_fmt_dur(seconds))
+
+
+class FileQueuePanel(QWidget):
+    files_changed = Signal()
+    file_selected = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._files: list[Path] = []
+        self._statuses: list[str] = []
+        self._rows: list[_FileRow] = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(8)
+
+        header = QLabel("Файлы")
+        header.setObjectName("heading")
+        header.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        layout.addWidget(header)
+
+        self._drop_hint = QLabel(
+            '<div style="text-align: center; padding: 24px; color: #6c7086;">'
+            '<span style="font-size: 28px;">📂</span><br><br>'
+            '<b>Перетащите сюда</b><br>'
+            'видео или аудио файлы<br>'
+            '<span style="font-size: 11px; color: #585b70;">'
+            'MP4, MP3, WAV, MKV, AVI, FLAC, OGG...</span>'
+            '</div>'
+        )
+        self._drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._drop_hint.setStyleSheet(
+            "border: 2px dashed #45475a; border-radius: 10px; "
+            "margin: 4px; padding: 16px; background-color: #181825;"
+        )
+        layout.addWidget(self._drop_hint)
+
+        self._list = QListWidget()
+        self._list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self._list.setVisible(False)
+        self._list.currentRowChanged.connect(self._on_row_changed)
+        layout.addWidget(self._list, stretch=1)
+
+        # Primary action gets its own full-width row so its label is never
+        # clipped; secondary actions share the row below.
+        self._add_btn = QPushButton("Добавить файлы")
+        self._add_btn.clicked.connect(self._on_add_files)
+        layout.addWidget(self._add_btn)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self._remove_btn = QPushButton("Удалить")
+        self._remove_btn.clicked.connect(self._on_remove_selected)
+        btn_row.addWidget(self._remove_btn)
+
+        self._clear_btn = QPushButton("Очистить")
+        self._clear_btn.clicked.connect(self._on_clear)
+        btn_row.addWidget(self._clear_btn)
+        layout.addLayout(btn_row)
+
+        self._init_probe()
+
+    # ----------------------------------------------------------- duration probe
+    def _init_probe(self):
+        self._probe_queue: list[int] = []
+        self._probe_busy = False
+        if _PROBE_AVAILABLE:
+            self._probe = QMediaPlayer(self)
+            self._probe_out = QAudioOutput(self)
+            self._probe_out.setMuted(True)
+            self._probe.setAudioOutput(self._probe_out)
+            self._probe.durationChanged.connect(self._on_probe_duration)
+        else:
+            self._probe = None
+
+    def _enqueue_probe(self, index: int):
+        if self._probe is None:
+            return
+        self._probe_queue.append(index)
+        self._pump_probe()
+
+    def _pump_probe(self):
+        if self._probe is None or self._probe_busy or not self._probe_queue:
+            return
+        self._probe_busy = True
+        self._probe_idx = self._probe_queue.pop(0)
+        if 0 <= self._probe_idx < len(self._files):
+            self._probe.setSource(QUrl.fromLocalFile(str(self._files[self._probe_idx])))
+        else:
+            self._probe_busy = False
+            self._pump_probe()
+
+    def _on_probe_duration(self, ms: int):
+        if not self._probe_busy:
+            return
+        if ms <= 0:
+            return  # wait for the real value
+        idx = self._probe_idx
+        if 0 <= idx < len(self._rows):
+            self._rows[idx].set_duration(ms / 1000.0)
+        self._probe.stop()
+        self._probe_busy = False
+        self._pump_probe()
+
+    # ----------------------------------------------------------------- helpers
+    def _on_row_changed(self, row: int):
+        if 0 <= row < len(self._files):
+            self.file_selected.emit(row)
+
+    def _update_visibility(self):
+        has_files = len(self._files) > 0
+        self._drop_hint.setVisible(not has_files)
+        self._list.setVisible(has_files)
+
+    @property
+    def files(self) -> list[Path]:
+        return list(self._files)
+
+    def set_status(self, index: int, status: str):
+        if 0 <= index < len(self._statuses):
+            self._statuses[index] = status
+            self._rows[index].set_status(status)
+
+    def set_progress(self, index: int, frac: float):
+        if 0 <= index < len(self._rows):
+            self._rows[index].set_progress(frac)
+
+    def set_all_pending(self):
+        for i in range(len(self._statuses)):
+            self._statuses[i] = FileStatus.PENDING
+            self._rows[i].set_status(FileStatus.PENDING)
+
+    def set_enabled(self, enabled: bool):
+        self._add_btn.setEnabled(enabled)
+        self._remove_btn.setEnabled(enabled)
+        self._clear_btn.setEnabled(enabled)
+
+    # --------------------------------------------------------------- drag/drop
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = []
+        for url in event.mimeData().urls():
+            p = Path(url.toLocalFile())
+            if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS:
+                paths.append(p)
+            elif p.is_dir():
+                for ext in SUPPORTED_EXTENSIONS:
+                    paths.extend(p.glob(f"*{ext}"))
+        self._add_paths(paths)
+        event.acceptProposedAction()
+
+    def _on_add_files(self):
+        exts = " ".join(f"*{e}" for e in sorted(SUPPORTED_EXTENSIONS))
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Выберите аудио/видео файлы", "",
+            f"Медиа файлы ({exts});;Все файлы (*)",
+        )
+        self._add_paths([Path(f) for f in files])
+
+    def _on_remove_selected(self):
+        indices = sorted(
+            {self._list.row(item) for item in self._list.selectedItems()},
+            reverse=True,
+        )
+        for i in indices:
+            self._files.pop(i)
+            self._statuses.pop(i)
+            self._rows.pop(i)
+            self._list.takeItem(i)
+        self._update_visibility()
+        self.files_changed.emit()
+
+    def _on_clear(self):
+        self._files.clear()
+        self._statuses.clear()
+        self._rows.clear()
+        self._list.clear()
+        self._update_visibility()
+        self.files_changed.emit()
+
+    def _add_paths(self, paths: list[Path]):
+        existing = {f.resolve() for f in self._files}
+        for p in paths:
+            if p.resolve() in existing:
+                continue
+            self._files.append(p)
+            self._statuses.append(FileStatus.PENDING)
+            index = len(self._files) - 1
+
+            row = _FileRow(p.name)
+            row.set_status(FileStatus.PENDING)
+            row.set_duration(0)
+            self._rows.append(row)
+
+            item = QListWidgetItem()
+            item.setSizeHint(row.sizeHint())
+            self._list.addItem(item)
+            self._list.setItemWidget(item, row)
+
+            existing.add(p.resolve())
+            self._enqueue_probe(index)
+        self._update_visibility()
+        self.files_changed.emit()

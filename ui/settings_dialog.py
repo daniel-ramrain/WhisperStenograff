@@ -1,0 +1,293 @@
+"""Full settings dialog with tabs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWidget,
+    QLabel, QComboBox, QSpinBox, QLineEdit, QCheckBox,
+    QPushButton, QFileDialog, QGroupBox, QMessageBox,
+)
+
+CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
+DEFAULT_OUTPUT = Path(__file__).resolve().parent.parent / "output"
+
+# Human-readable model captions (value kept as item userData).
+MODEL_CHOICES = [
+    ("large-v3", "large-v3 — макс. качество, медленно"),
+    ("large-v3-turbo", "large-v3-turbo — быстро, качество близко к топу"),
+    ("medium", "medium — компромисс"),
+    ("small", "small — быстро, ниже качество"),
+    ("base", "base — очень быстро"),
+    ("tiny", "tiny — максимально быстро, черновик"),
+]
+
+# One-click presets shown in the main window. Changing model/batch manually in
+# this dialog flips the active preset to "custom".
+PRESETS = {
+    "speed": {"model": "large-v3-turbo", "compute_type": "int8", "batch_size": 8},
+    "balanced": {"model": "large-v3-turbo", "compute_type": "float16", "batch_size": 4},
+    "quality": {"model": "large-v3", "compute_type": "float16", "batch_size": 4},
+}
+PRESET_LABELS = {"speed": "Скорость", "balanced": "Баланс", "quality": "Качество"}
+PRESET_ORDER = ["speed", "balanced", "quality"]
+
+
+def preset_from_config(cfg: dict) -> str | None:
+    """Return the preset key matching the given config, or None (custom)."""
+    for key, spec in PRESETS.items():
+        if all(cfg.get(k) == v for k, v in spec.items()):
+            return key
+    return None
+
+
+DEFAULTS = {
+    "model": "large-v3",
+    "language": "ru",
+    "compute_type": "float16",
+    "batch_size": 4,
+    "diarize": True,
+    "speakers": 0,
+    "hf_token": "",
+    "output_dir": str(DEFAULT_OUTPUT),
+    "device": "cuda",
+    "preset": "quality",
+}
+
+
+def _link(url: str, text: str) -> str:
+    return f'<a href="{url}" style="color: #89b4fa;">{text}</a>'
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Настройки")
+        self.setMinimumSize(550, 480)
+
+        layout = QVBoxLayout(self)
+
+        self._tabs = QTabWidget()
+        layout.addWidget(self._tabs)
+
+        self._tabs.addTab(self._build_model_tab(), "Модель")
+        self._tabs.addTab(self._build_diarize_tab(), "Диаризация")
+        self._tabs.addTab(self._build_output_tab(), "Вывод")
+        self._tabs.addTab(self._build_advanced_tab(), "Дополнительно")
+
+        btn_row = QHBoxLayout()
+        reset_btn = QPushButton("Сбросить")
+        reset_btn.clicked.connect(self._reset_defaults)
+        btn_row.addWidget(reset_btn)
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Отмена")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+        save_btn = QPushButton("Сохранить")
+        save_btn.setObjectName("startBtn")
+        save_btn.clicked.connect(self._save_and_accept)
+        btn_row.addWidget(save_btn)
+        layout.addLayout(btn_row)
+
+        self._load_config()
+
+    def _build_model_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setSpacing(12)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Модель:"))
+        self._model = QComboBox()
+        for value, label in MODEL_CHOICES:
+            self._model.addItem(label, value)
+        row.addWidget(self._model, stretch=1)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Язык:"))
+        self._lang = QComboBox()
+        self._lang.addItems(["ru", "en", "de", "fr", "es", "zh", "ja", "ko", "uk", "ar"])
+        self._lang.setEditable(True)
+        row.addWidget(self._lang)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Точность:"))
+        self._compute = QComboBox()
+        self._compute.addItems(["float16", "int8", "float32"])
+        row.addWidget(self._compute)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Размер батча:"))
+        self._batch = QSpinBox()
+        self._batch.setRange(1, 32)
+        self._batch.setValue(4)
+        self._batch.setToolTip("Уменьшите до 1 при нехватке видеопамяти")
+        row.addWidget(self._batch)
+        layout.addLayout(row)
+
+        layout.addStretch()
+        return w
+
+    def _build_diarize_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setSpacing(12)
+
+        self._diarize = QCheckBox("Разделять по спикерам")
+        self._diarize.setChecked(True)
+        layout.addWidget(self._diarize)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Спикеры:"))
+        self._speakers = QSpinBox()
+        self._speakers.setRange(0, 20)
+        self._speakers.setValue(0)
+        self._speakers.setSpecialValueText("Авто")
+        row.addWidget(self._speakers)
+        layout.addLayout(row)
+
+        group = QGroupBox("Токен HuggingFace")
+        g_layout = QVBoxLayout(group)
+
+        link1 = _link("https://huggingface.co/join", "Создать аккаунт")
+        link2 = _link(
+            "https://huggingface.co/pyannote/speaker-diarization-community-1",
+            "Принять условия",
+        )
+        link3 = _link("https://huggingface.co/settings/tokens", "Создать токен")
+        links = QLabel(f"{link1} | {link2} | {link3}")
+        links.setOpenExternalLinks(True)
+        g_layout.addWidget(links)
+
+        self._hf_token = QLineEdit()
+        self._hf_token.setPlaceholderText("hf_...")
+        self._hf_token.setEchoMode(QLineEdit.EchoMode.Password)
+        g_layout.addWidget(self._hf_token)
+
+        show_btn = QPushButton("Показать / скрыть токен")
+        show_btn.clicked.connect(self._toggle_token_visibility)
+        g_layout.addWidget(show_btn)
+
+        layout.addWidget(group)
+        layout.addStretch()
+        return w
+
+    def _build_output_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setSpacing(12)
+
+        layout.addWidget(QLabel("Папка результатов:"))
+        row = QHBoxLayout()
+        self._output_dir = QLineEdit()
+        self._output_dir.setText(str(DEFAULT_OUTPUT))
+        row.addWidget(self._output_dir)
+        browse = QPushButton("Обзор...")
+        browse.clicked.connect(self._browse_output)
+        row.addWidget(browse)
+        layout.addLayout(row)
+
+        layout.addStretch()
+        return w
+
+    def _build_advanced_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setSpacing(12)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Устройство:"))
+        self._device = QComboBox()
+        self._device.addItems(["cuda", "cpu"])
+        row.addWidget(self._device)
+        layout.addLayout(row)
+
+        hint = QLabel(
+            '<span style="color: #a6adc8; font-size: 11px;">'
+            "<b>cuda</b> — ускорение на видеокарте NVIDIA. "
+            "<b>cpu</b> — если нет совместимого GPU (значительно медленнее)."
+            "</span>"
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        layout.addStretch()
+        return w
+
+    def _toggle_token_visibility(self):
+        if self._hf_token.echoMode() == QLineEdit.EchoMode.Password:
+            self._hf_token.setEchoMode(QLineEdit.EchoMode.Normal)
+        else:
+            self._hf_token.setEchoMode(QLineEdit.EchoMode.Password)
+
+    def _browse_output(self):
+        path = QFileDialog.getExistingDirectory(
+            self, "Выберите папку", self._output_dir.text()
+        )
+        if path:
+            self._output_dir.setText(path)
+
+    def _save_and_accept(self):
+        self.save_config()
+        self.accept()
+
+    def _reset_defaults(self):
+        self._apply_data(DEFAULTS)
+
+    def get_config(self) -> dict:
+        data = {
+            "model": self._model.currentData(),
+            "language": self._lang.currentText(),
+            "compute_type": self._compute.currentText(),
+            "batch_size": self._batch.value(),
+            "diarize": self._diarize.isChecked(),
+            "speakers": self._speakers.value(),
+            "hf_token": self._hf_token.text().strip(),
+            "output_dir": self._output_dir.text(),
+            "device": self._device.currentText(),
+        }
+        # Keep the preset in sync: manual model/batch edits become "custom".
+        data["preset"] = preset_from_config(data) or "custom"
+        return data
+
+    def save_config(self):
+        data = self.get_config()
+        try:
+            CONFIG_PATH.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError:
+            pass
+
+    def _load_config(self):
+        data = dict(DEFAULTS)
+        if CONFIG_PATH.exists():
+            try:
+                data.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                pass
+        self._apply_data(data)
+
+    def _apply_data(self, data: dict):
+        idx = self._model.findData(data.get("model", "large-v3"))
+        if idx >= 0:
+            self._model.setCurrentIndex(idx)
+        self._lang.setCurrentText(data.get("language", "ru"))
+        idx = self._compute.findText(data.get("compute_type", "float16"))
+        if idx >= 0:
+            self._compute.setCurrentIndex(idx)
+        self._batch.setValue(data.get("batch_size", 4))
+        self._diarize.setChecked(data.get("diarize", True))
+        self._speakers.setValue(data.get("speakers", 0))
+        self._hf_token.setText(data.get("hf_token", ""))
+        self._output_dir.setText(data.get("output_dir", str(DEFAULT_OUTPUT)))
+        idx = self._device.findText(data.get("device", "cuda"))
+        if idx >= 0:
+            self._device.setCurrentIndex(idx)

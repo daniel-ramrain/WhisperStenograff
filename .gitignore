@@ -1,0 +1,50 @@
+# Virtual environment
+whisperx-env/
+
+# Build artifacts
+dist/
+build_temp/
+*.spec
+*.exe
+# ...but ship the prebuilt launcher so users don't need PyInstaller
+!WhisperStenograff.exe
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+*.egg
+
+# Pytest
+.pytest_cache/
+tmp/
+
+# App runtime
+config.json
+output/
+pip-cache/
+logs/
+models-cache/
+*.lnk
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Logs
+*.log
+
+# Misc
+*.bak
+lz4.txt
+
+docs/

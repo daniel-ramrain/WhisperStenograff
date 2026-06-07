@@ -1,0 +1,161 @@
+"""Media transport bar with optional video preview, over QMediaPlayer.
+
+Plays the source media file directly. For video containers a video surface is
+shown above the transport bar so the user can scrub through the picture and
+double-check the transcript against what is on screen; for audio files the
+video surface is hidden and only the transport bar remains.
+
+Gracefully degrades to a disabled no-op widget if QtMultimedia is unavailable.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Signal, Qt, QUrl
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QSlider, QLabel
+
+from transcribe import is_video_file
+
+try:
+    from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+    from PySide6.QtMultimediaWidgets import QVideoWidget
+    AUDIO_AVAILABLE = True
+except Exception:  # pragma: no cover - platform without multimedia backend
+    AUDIO_AVAILABLE = False
+
+
+def _fmt_time(ms: int) -> str:
+    s = max(0, ms) // 1000
+    m, s = divmod(s, 60)
+    if m >= 60:
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+class AudioPlayer(QWidget):
+    """Transport bar + optional video preview.
+
+    Emits position_changed(seconds) so the transcript can be highlighted in sync.
+    """
+
+    position_changed = Signal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("audioPlayer")
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 6, 10, 6)
+        outer.setSpacing(6)
+
+        # --- Video surface (shown only for video files) ---
+        self._video = None
+        if AUDIO_AVAILABLE:
+            self._video = QVideoWidget(self)
+            self._video.setMinimumHeight(180)
+            self._video.setMaximumHeight(360)
+            self._video.setStyleSheet("background-color: #000000; border-radius: 6px;")
+            self._video.setVisible(False)
+            outer.addWidget(self._video)
+
+        # --- Transport row ---
+        transport = QHBoxLayout()
+        transport.setContentsMargins(0, 0, 0, 0)
+        transport.setSpacing(10)
+
+        self._play_btn = QPushButton("▶")
+        self._play_btn.setObjectName("playBtn")
+        self._play_btn.setFixedWidth(40)
+        self._play_btn.clicked.connect(self._toggle_play)
+        transport.addWidget(self._play_btn)
+
+        self._cur_label = QLabel("00:00")
+        self._cur_label.setObjectName("subtext")
+        transport.addWidget(self._cur_label)
+
+        self._slider = QSlider(Qt.Orientation.Horizontal)
+        self._slider.setRange(0, 0)
+        self._slider.sliderMoved.connect(self._on_slider_moved)
+        self._slider.sliderReleased.connect(self._on_slider_released)
+        transport.addWidget(self._slider, stretch=1)
+
+        self._dur_label = QLabel("00:00")
+        self._dur_label.setObjectName("subtext")
+        transport.addWidget(self._dur_label)
+
+        outer.addLayout(transport)
+
+        if AUDIO_AVAILABLE:
+            self._player = QMediaPlayer(self)
+            self._audio = QAudioOutput(self)
+            self._player.setAudioOutput(self._audio)
+            self._player.setVideoOutput(self._video)
+            self._player.positionChanged.connect(self._on_position)
+            self._player.durationChanged.connect(self._on_duration)
+            self._player.playbackStateChanged.connect(self._on_state)
+        else:
+            self._player = None
+            self.setEnabled(False)
+            self.setToolTip("Воспроизведение недоступно: модуль QtMultimedia не найден.")
+
+    @property
+    def available(self) -> bool:
+        return AUDIO_AVAILABLE
+
+    def set_source(self, path: Path | None):
+        if not AUDIO_AVAILABLE:
+            return
+        self._player.stop()
+        if path is None:
+            self._player.setSource(QUrl())
+            self._slider.setRange(0, 0)
+            self._cur_label.setText("00:00")
+            self._dur_label.setText("00:00")
+            self._video.setVisible(False)
+            return
+        self._video.setVisible(is_video_file(path))
+        self._player.setSource(QUrl.fromLocalFile(str(path)))
+
+    def play_from(self, seconds: float):
+        if not AUDIO_AVAILABLE:
+            return
+        self._player.setPosition(int(max(0.0, seconds) * 1000))
+        self._player.play()
+
+    def stop(self):
+        if AUDIO_AVAILABLE:
+            self._player.stop()
+
+    def _toggle_play(self):
+        if not AUDIO_AVAILABLE:
+            return
+        if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._player.pause()
+        else:
+            self._player.play()
+
+    def _on_position(self, ms: int):
+        if not self._slider.isSliderDown():
+            self._slider.setValue(ms)
+        self._cur_label.setText(_fmt_time(ms))
+        self.position_changed.emit(ms / 1000.0)
+
+    def _on_duration(self, ms: int):
+        self._slider.setRange(0, ms)
+        self._dur_label.setText(_fmt_time(ms))
+
+    def _on_state(self, state):
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self._play_btn.setText("⏸" if playing else "▶")
+
+    def _on_slider_moved(self, value: int):
+        self._cur_label.setText(_fmt_time(value))
+        # Live-scrub the video frame while dragging so the user can find a spot.
+        if AUDIO_AVAILABLE:
+            self._player.setPosition(value)
+
+    def _on_slider_released(self):
+        if AUDIO_AVAILABLE:
+            self._player.setPosition(self._slider.value())

@@ -1,0 +1,539 @@
+"""
+WhisperStenograff — transcription engine with speaker diarization.
+
+Usage (CLI):
+    python transcribe.py <audio_or_video_file> [options]
+
+Examples:
+    python transcribe.py interview.mp4
+    python transcribe.py podcast.mp3 --model large-v3-turbo --speakers 3
+    python transcribe.py lecture.wav --lang en --no-diarize
+"""
+
+from __future__ import annotations
+
+import paths  # noqa: F401  # redirects model caches into the project before torch loads
+
+import argparse
+import gc
+import inspect
+import logging
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Callable, Optional
+
+import torch
+import whisperx
+from whisperx.diarize import DiarizationPipeline, assign_word_speakers
+
+logger = logging.getLogger(__name__)
+
+VIDEO_EXTENSIONS = {".mp4", ".webm", ".mkv", ".avi", ".mov"}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".wma", ".aac", ".opus"}
+SUPPORTED_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+
+
+def is_video_file(path) -> bool:
+    """True if the path looks like a video container (for preview purposes)."""
+    from pathlib import Path as _P
+    return _P(path).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def describe_error(exc: BaseException) -> str:
+    """Turn a raw engine exception into a short, actionable message in Russian.
+
+    Memory-exhaustion errors (the most common failure on consumer GPUs) get a
+    concrete list of things to try; everything else falls back to the raw text.
+    """
+    text = f"{type(exc).__name__}: {exc}".lower()
+    memory_markers = (
+        "out of memory", "cuda out of memory", "cuda error: out of memory",
+        "cublas", "cudnn", "bad_alloc", "bad allocation", "cudamalloc",
+        "not enough memory", "defaultcpuallocator", "can't allocate memory",
+        "paging file is too small", "[enforce fail",
+    )
+    if any(m in text for m in memory_markers):
+        return (
+            "Не хватило памяти (видеопамяти GPU или ОЗУ) для обработки этого файла.\n\n"
+            "Что можно сделать:\n"
+            "  • Уменьшите «Батч» в быстрых настройках (попробуйте 1 или 2).\n"
+            "  • Выберите модель полегче в «Настройках» (large-v3 → medium → small).\n"
+            "  • Закройте программы, которые тоже грузят видеопамять "
+            "(браузер с видео, игры, другие нейросети).\n"
+            "  • Если памяти GPU всё равно мало — переключите устройство на CPU "
+            "в «Настройках» (медленнее, но без ограничения видеопамяти)."
+        )
+
+    ffmpeg_markers = ("ffmpeg", "no such file or directory: 'ffmpeg'", "winerror 2")
+    if any(m in text for m in ffmpeg_markers):
+        return (
+            "Не удалось декодировать файл — похоже, не найден ffmpeg.\n\n"
+            "Установите ffmpeg (https://ffmpeg.org/download.html) и добавьте его в PATH, "
+            "затем перезапустите приложение."
+        )
+
+    return f"{type(exc).__name__}: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Data structures
+# ---------------------------------------------------------------------------
+
+class Step(Enum):
+    LOAD_AUDIO = "load_audio"
+    TRANSCRIBE = "transcribe"
+    ALIGN = "align"
+    DIARIZE = "diarize"
+    SAVE = "save"
+
+
+class TranscriptionCancelled(Exception):
+    """Raised when the user requests a stop between pipeline steps."""
+
+
+# Relative cost of each step — used to drive an honest overall progress bar.
+# Transcription dominates wall-clock time, the rest are comparatively cheap.
+_STEP_WEIGHTS = {
+    Step.LOAD_AUDIO.value: 0.05,
+    Step.TRANSCRIBE.value: 0.70,
+    Step.ALIGN.value: 0.15,
+    Step.DIARIZE.value: 0.10,
+}
+_STEP_ORDER = [
+    Step.LOAD_AUDIO.value, Step.TRANSCRIBE.value,
+    Step.ALIGN.value, Step.DIARIZE.value,
+]
+
+
+def overall_progress(step_value: str, progress: float) -> float:
+    """Map a (step, in-step fraction) pair to a 0..1 overall fraction."""
+    progress = max(0.0, min(1.0, progress))
+    acc = 0.0
+    for s in _STEP_ORDER:
+        weight = _STEP_WEIGHTS[s]
+        if s == step_value:
+            return acc + weight * progress
+        acc += weight
+    return min(1.0, acc)
+
+
+@dataclass
+class TranscribeConfig:
+    model_name: str = "large-v3"
+    language: str = "ru"
+    device: str = "cuda"
+    compute_type: str = "float16"
+    batch_size: int = 4
+    num_speakers: Optional[int] = None
+    min_speakers: Optional[int] = None
+    max_speakers: Optional[int] = None
+    diarize: bool = True
+    hf_token: Optional[str] = None
+    output_dir: Optional[Path] = None
+
+    def __post_init__(self):
+        if self.device == "cuda" and not torch.cuda.is_available():
+            logger.warning("CUDA not available, falling back to CPU")
+            self.device = "cpu"
+            self.compute_type = "float32"
+        if self.device == "cpu" and self.compute_type == "float16":
+            logger.warning("float16 is not supported on CPU, switching to int8")
+            self.compute_type = "int8"
+
+
+@dataclass
+class Segment:
+    start: float
+    end: float
+    text: str
+    speaker: str = "UNKNOWN"
+
+
+@dataclass
+class TranscribeResult:
+    segments: list[Segment] = field(default_factory=list)
+    language: str = ""
+    duration_audio: float = 0.0
+    duration_processing: float = 0.0
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def speakers(self) -> list[str]:
+        return sorted({s.speaker for s in self.segments})
+
+
+ProgressCallback = Optional[Callable[[Step, float, str], None]]
+CancelCallback = Optional[Callable[[], bool]]
+
+
+# ---------------------------------------------------------------------------
+# Core engine (reusable from GUI)
+# ---------------------------------------------------------------------------
+
+class TranscribeEngine:
+    """Stateless transcription engine. Each call to `run()` is independent."""
+
+    def run(
+        self,
+        input_path: Path,
+        config: TranscribeConfig,
+        on_progress: ProgressCallback = None,
+        should_stop: CancelCallback = None,
+    ) -> TranscribeResult:
+        t_start = time.time()
+        warnings: list[str] = []
+
+        self._check_cancel(should_stop)
+        self._report(on_progress, Step.LOAD_AUDIO, 0.0, "Loading audio...")
+        audio = whisperx.load_audio(str(input_path))
+        duration_audio = len(audio) / 16_000
+        self._report(on_progress, Step.LOAD_AUDIO, 1.0,
+                     f"Audio loaded ({duration_audio:.0f}s)")
+
+        self._check_cancel(should_stop)
+        self._report(on_progress, Step.TRANSCRIBE, 0.0,
+                     f"Transcribing with {config.model_name}...")
+        raw = self._transcribe(audio, config, on_progress)
+        self._report(on_progress, Step.TRANSCRIBE, 1.0,
+                     f"Transcribed — {len(raw['segments'])} segments")
+
+        self._check_cancel(should_stop)
+        self._report(on_progress, Step.ALIGN, 0.0, "Aligning words...")
+        aligned = self._align(audio, raw, config)
+        self._report(on_progress, Step.ALIGN, 1.0, "Alignment complete")
+
+        if config.diarize and self._resolve_hf_token(config):
+            self._check_cancel(should_stop)
+            self._report(on_progress, Step.DIARIZE, 0.0, "Diarizing speakers...")
+            aligned = self._diarize(audio, aligned, config)
+            n_speakers = len({s.get("speaker") for s in aligned["segments"]})
+            self._report(on_progress, Step.DIARIZE, 1.0,
+                         f"Diarization complete — {n_speakers} speaker(s)")
+        elif config.diarize:
+            msg = ("Диаризация пропущена: не найден токен HuggingFace "
+                   "(Настройки → Диаризация).")
+            logger.warning(msg)
+            warnings.append(msg)
+
+        result = self._build_result(aligned, config.language, duration_audio)
+        result.warnings = warnings
+        result.duration_processing = time.time() - t_start
+        return result
+
+    # -- pipeline steps --
+
+    def _transcribe(self, audio, config: TranscribeConfig,
+                    on_progress: ProgressCallback) -> dict:
+        model = whisperx.load_model(
+            config.model_name,
+            device=config.device,
+            compute_type=config.compute_type,
+            language=config.language,
+        )
+
+        last_pct = -1
+
+        def _on_chunk(percent: float):
+            # whisperX reports 0..100 across speech chunks; throttle to whole
+            # percents to avoid redundant signal/redraw churn.
+            nonlocal last_pct
+            pct = int(percent)
+            if pct != last_pct:
+                last_pct = pct
+                self._report_progress(on_progress, Step.TRANSCRIBE, percent / 100.0)
+
+        kwargs = dict(
+            batch_size=config.batch_size,
+            language=config.language,
+            print_progress=False,
+        )
+        if "progress_callback" in inspect.signature(model.transcribe).parameters:
+            kwargs["progress_callback"] = _on_chunk
+
+        result = model.transcribe(audio, **kwargs)
+        del model
+        self._free_vram()
+        return result
+
+    def _align(self, audio, raw: dict, config: TranscribeConfig) -> dict:
+        align_model, metadata = whisperx.load_align_model(
+            language_code=config.language, device=config.device,
+        )
+        result = whisperx.align(
+            raw["segments"], align_model, metadata,
+            audio, config.device, return_char_alignments=False,
+        )
+        del align_model
+        self._free_vram()
+        return result
+
+    def _diarize(self, audio, aligned: dict, config: TranscribeConfig) -> dict:
+        pipeline = DiarizationPipeline(
+            token=config.hf_token, device=config.device,
+        )
+        diarize_result = pipeline(
+            audio,
+            num_speakers=config.num_speakers,
+            min_speakers=config.min_speakers,
+            max_speakers=config.max_speakers,
+        )
+        result = assign_word_speakers(diarize_result, aligned)
+        del pipeline
+        self._free_vram()
+        return result
+
+    # -- helpers --
+
+    @staticmethod
+    def _check_cancel(should_stop: CancelCallback):
+        if should_stop and should_stop():
+            raise TranscriptionCancelled()
+
+    @staticmethod
+    def _resolve_hf_token(config: TranscribeConfig) -> bool:
+        if config.hf_token:
+            return True
+        config.hf_token = os.environ.get("HF_TOKEN")
+        if config.hf_token:
+            return True
+        token_path = Path.home() / ".cache" / "huggingface" / "token"
+        if token_path.exists():
+            config.hf_token = token_path.read_text().strip()
+            return True
+        return False
+
+    @staticmethod
+    def _free_vram():
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    @staticmethod
+    def _report(cb: ProgressCallback, step: Step, progress: float, msg: str):
+        logger.info("[%s] %s", step.value, msg)
+        if cb:
+            cb(step, progress, msg)
+
+    @staticmethod
+    def _report_progress(cb: ProgressCallback, step: Step, progress: float):
+        # Frequent in-step tick: empty msg signals "update the bar only, do not
+        # log" so we don't flood the log panel / terminal with hundreds of lines.
+        if cb:
+            cb(step, progress, "")
+
+    @staticmethod
+    def _build_result(data: dict, language: str,
+                      duration_audio: float) -> TranscribeResult:
+        segments = []
+        for seg in data.get("segments", []):
+            segments.append(Segment(
+                start=seg["start"],
+                end=seg["end"],
+                text=seg.get("text", "").strip(),
+                speaker=seg.get("speaker", "UNKNOWN"),
+            ))
+        return TranscribeResult(
+            segments=segments,
+            language=language,
+            duration_audio=duration_audio,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Output formatters
+# ---------------------------------------------------------------------------
+
+def _ts(seconds: float) -> str:
+    """HH:MM:SS,mmm for SRT."""
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = int(seconds % 60)
+    ms = int((seconds - int(seconds)) * 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _ts_short(seconds: float) -> str:
+    """Compact timestamp for TXT."""
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = int(seconds % 60)
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def save_txt(result: TranscribeResult, path: Path) -> Path:
+    with open(path, "w", encoding="utf-8") as f:
+        for seg in result.segments:
+            f.write(
+                f"[{_ts_short(seg.start)} - {_ts_short(seg.end)}] "
+                f"{seg.speaker}: {seg.text}\n"
+            )
+    return path
+
+
+def save_srt(result: TranscribeResult, path: Path) -> Path:
+    with open(path, "w", encoding="utf-8") as f:
+        for i, seg in enumerate(result.segments, 1):
+            f.write(f"{i}\n")
+            f.write(f"{_ts(seg.start)} --> {_ts(seg.end)}\n")
+            f.write(f"[{seg.speaker}] {seg.text}\n\n")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+_STEP_PREFIX = {
+    Step.LOAD_AUDIO: "[1/4]",
+    Step.TRANSCRIBE: "[2/4]",
+    Step.ALIGN:      "[3/4]",
+    Step.DIARIZE:    "[4/4]",
+    Step.SAVE:       "[save]",
+}
+
+_STEP_LABEL = {
+    Step.LOAD_AUDIO: "Загрузка аудио",
+    Step.TRANSCRIBE: "Транскрибация",
+    Step.ALIGN:      "Выравнивание слов",
+    Step.DIARIZE:    "Разделение по спикерам",
+    Step.SAVE:       "Сохранение",
+}
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Transcribe audio/video with speaker diarization (whisperX)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Supported formats: " + ", ".join(sorted(SUPPORTED_EXTENSIONS)),
+    )
+    p.add_argument("input", help="Path to audio or video file")
+    p.add_argument("--model", default="large-v3",
+                   help="Whisper model (default: large-v3)")
+    p.add_argument("--lang", default="ru",
+                   help="Language code (default: ru)")
+    p.add_argument("--speakers", type=int, default=None,
+                   help="Exact number of speakers (improves diarization)")
+    p.add_argument("--min-speakers", type=int, default=None)
+    p.add_argument("--max-speakers", type=int, default=None)
+    p.add_argument("--hf-token", default=None,
+                   help="HuggingFace token for diarization")
+    p.add_argument("--no-diarize", action="store_true",
+                   help="Skip speaker diarization")
+    p.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    p.add_argument("--compute-type", default="float16",
+                   choices=["float16", "int8", "float32"])
+    p.add_argument("--batch-size", type=int, default=4,
+                   help="Batch size (default: 4, reduce to 1 if OOM)")
+    p.add_argument("--output-dir", default=None,
+                   help="Output directory (default: same as input)")
+    p.add_argument("--no-anim", action="store_true",
+                   help="Disable the kitten progress animation")
+    return p
+
+
+def main():
+    parser = build_cli_parser()
+    args = parser.parse_args()
+
+    # Keep engine INFO logs quiet on the live line; the progress callback
+    # prints every step as a permanent line above the animation instead.
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    input_path = Path(args.input)
+    if not input_path.exists():
+        print(f"Error: file not found — {input_path}", file=sys.stderr)
+        sys.exit(1)
+    if input_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        print(f"Warning: unknown format {input_path.suffix}, trying anyway...",
+              file=sys.stderr)
+
+    config = TranscribeConfig(
+        model_name=args.model,
+        language=args.lang,
+        device=args.device,
+        compute_type=args.compute_type,
+        batch_size=args.batch_size,
+        num_speakers=args.speakers,
+        min_speakers=args.min_speakers,
+        max_speakers=args.max_speakers,
+        diarize=not args.no_diarize,
+        hf_token=args.hf_token,
+        output_dir=Path(args.output_dir) if args.output_dir else None,
+    )
+
+    print(f"\n{'=' * 50}")
+    print(f"  WhisperStenograff")
+    print(f"{'=' * 50}")
+    print(f"  File:     {input_path.name}")
+    print(f"  Model:    {config.model_name}")
+    print(f"  Language: {config.language}")
+    print(f"  Device:   {config.device} ({config.compute_type})")
+    print(f"  Batch:    {config.batch_size}")
+    print(f"  Diarize:  {'yes' if config.diarize else 'no'}")
+    print(f"{'=' * 50}\n")
+
+    from cli_anim import CliAnimator
+
+    animator = CliAnimator(enabled=not args.no_anim)
+    last_label = _STEP_LABEL[Step.LOAD_AUDIO]
+
+    def on_progress(step: Step, progress: float, msg: str):
+        nonlocal last_label
+        label = _STEP_LABEL.get(step, last_label)
+        last_label = label
+        # Non-empty msg is a milestone -> print a permanent line; an empty msg
+        # is a frequent in-step tick -> just advance the bar.
+        if msg:
+            animator.log(f"  {_STEP_PREFIX.get(step, '[??]')} {msg}")
+        animator.update(overall_progress(step.value, progress), label)
+
+    engine = TranscribeEngine()
+    animator.start()
+    try:
+        result = engine.run(input_path, config, on_progress=on_progress)
+        animator.update(1.0, "Готово")
+    finally:
+        animator.stop()
+
+    for warn in result.warnings:
+        print(f"  ВНИМАНИЕ: {warn}")
+
+    out_dir = config.output_dir or input_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = input_path.stem
+
+    txt_path = save_txt(result, out_dir / f"{stem}.txt")
+    srt_path = save_srt(result, out_dir / f"{stem}.srt")
+
+    print(f"\n{'=' * 50}")
+    print(f"  Results")
+    print(f"{'=' * 50}")
+    print(f"  Segments: {len(result.segments)}")
+    print(f"  Speakers: {', '.join(result.speakers)}")
+    print(f"  Audio:    {result.duration_audio:.0f}s")
+    print(f"  Time:     {result.duration_processing:.1f}s")
+    print(f"  TXT:      {txt_path}")
+    print(f"  SRT:      {srt_path}")
+    print()
+
+    preview_count = min(10, len(result.segments))
+    for seg in result.segments[:preview_count]:
+        print(f"  [{_ts_short(seg.start)} - {_ts_short(seg.end)}] "
+              f"{seg.speaker}: {seg.text}")
+    if len(result.segments) > preview_count:
+        print(f"  ... and {len(result.segments) - preview_count} more")
+    print()
+
+
+if __name__ == "__main__":
+    main()
