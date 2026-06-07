@@ -235,6 +235,20 @@ class SettingsDialog(QDialog):
             self._output_dir.setText(path)
 
     def _save_and_accept(self):
+        token = self._hf_token.text().strip()
+        if token and not token.startswith("hf_"):
+            reply = QMessageBox.warning(
+                self, "Похоже, это не токен Hugging Face",
+                "Токен Hugging Face начинается с «hf_», а введённый — нет "
+                "(например, «ghp_...» — это токен GitHub).\n\n"
+                "С таким токеном диаризация выдаст ошибку 401.\n\n"
+                "Создать токен: https://huggingface.co/settings/tokens\n\n"
+                "Сохранить всё равно?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if reply != QMessageBox.StandardButton.Save:
+                return
         self.save_config()
         self.accept()
 

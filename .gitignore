@@ -3,6 +3,7 @@ whisperx-env/
 
 # Build artifacts
 dist/
+build/
 build_temp/
 *.spec
 *.exe

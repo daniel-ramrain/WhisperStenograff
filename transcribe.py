@@ -54,6 +54,7 @@ def describe_error(exc: BaseException) -> str:
         "out of memory", "cuda out of memory", "cuda error: out of memory",
         "cublas", "cudnn", "bad_alloc", "bad allocation", "cudamalloc",
         "not enough memory", "defaultcpuallocator", "can't allocate memory",
+        "failed to allocate memory", "mkl_malloc", "alloc failed",
         "paging file is too small", "[enforce fail",
     )
     if any(m in text for m in memory_markers):
@@ -66,6 +67,28 @@ def describe_error(exc: BaseException) -> str:
             "(браузер с видео, игры, другие нейросети).\n"
             "  • Если памяти GPU всё равно мало — переключите устройство на CPU "
             "в «Настройках» (медленнее, но без ограничения видеопамяти)."
+        )
+
+    gated_markers = (
+        "gatedrepoerror", "gated repo", "401 client error", "unauthorized",
+        "is restricted", "must have access", "please log in", "access to model",
+        "repositorynotfounderror",
+    )
+    if any(m in text for m in gated_markers):
+        return (
+            "Нет доступа к модели диаризации pyannote на Hugging Face (ошибка 401).\n\n"
+            "Транскрибация прошла — не удалось только разделение по спикерам.\n\n"
+            "Как починить:\n"
+            "  1. Войдите на huggingface.co под аккаунтом, к которому привязан токен.\n"
+            "  2. Откройте страницы моделей и нажмите «Agree / принять условия»:\n"
+            "     • https://huggingface.co/pyannote/speaker-diarization-community-1\n"
+            "     • https://huggingface.co/pyannote/segmentation-3.0\n"
+            "  3. Проверьте токен в «Настройки → Диаризация» — он должен быть\n"
+            "     от Hugging Face и начинаться с «hf_» (а не «ghp_» от GitHub):\n"
+            "     https://huggingface.co/settings/tokens\n"
+            "  4. Запустите файл заново.\n\n"
+            "Если спикеры не нужны — отключите диаризацию в «Настройках», "
+            "и транскрибация будет сохраняться без разбивки по спикерам."
         )
 
     ffmpeg_markers = ("ffmpeg", "no such file or directory: 'ffmpeg'", "winerror 2")
@@ -209,10 +232,21 @@ class TranscribeEngine:
         if config.diarize and self._resolve_hf_token(config):
             self._check_cancel(should_stop)
             self._report(on_progress, Step.DIARIZE, 0.0, "Diarizing speakers...")
-            aligned = self._diarize(audio, aligned, config)
-            n_speakers = len({s.get("speaker") for s in aligned["segments"]})
-            self._report(on_progress, Step.DIARIZE, 1.0,
-                         f"Diarization complete — {n_speakers} speaker(s)")
+            try:
+                aligned = self._diarize(audio, aligned, config)
+                n_speakers = len({s.get("speaker") for s in aligned["segments"]})
+                self._report(on_progress, Step.DIARIZE, 1.0,
+                             f"Diarization complete — {n_speakers} speaker(s)")
+            except TranscriptionCancelled:
+                raise
+            except Exception as exc:
+                # Don't throw away a finished transcript just because speaker
+                # splitting failed (e.g. gated pyannote model / bad HF token).
+                logger.warning("Diarization failed, keeping transcript without "
+                               "speaker labels: %s", exc)
+                self._report(on_progress, Step.DIARIZE, 1.0,
+                             "Diarization skipped (failed)")
+                warnings.append(describe_error(exc))
         elif config.diarize:
             msg = ("Диаризация пропущена: не найден токен HuggingFace "
                    "(Настройки → Диаризация).")
@@ -295,16 +329,35 @@ class TranscribeEngine:
 
     @staticmethod
     def _resolve_hf_token(config: TranscribeConfig) -> bool:
-        if config.hf_token:
-            return True
-        config.hf_token = os.environ.get("HF_TOKEN")
-        if config.hf_token:
-            return True
-        token_path = Path.home() / ".cache" / "huggingface" / "token"
-        if token_path.exists():
-            config.hf_token = token_path.read_text().strip()
-            return True
-        return False
+        """Find an HF token from settings / env / cache, cleaned of whitespace.
+
+        Also warns if the token clearly is not a Hugging Face token (the most
+        common mistake is pasting a GitHub `ghp_...` token into the HF field).
+        """
+        def _clean(value: Optional[str]) -> Optional[str]:
+            value = (value or "").strip()
+            return value or None
+
+        token = _clean(config.hf_token)
+        if not token:
+            token = _clean(os.environ.get("HF_TOKEN"))
+        if not token:
+            token_path = Path.home() / ".cache" / "huggingface" / "token"
+            if token_path.exists():
+                token = _clean(token_path.read_text())
+
+        config.hf_token = token
+        if not token:
+            return False
+
+        if not token.startswith("hf_"):
+            logger.warning(
+                "Токен Hugging Face обычно начинается с 'hf_'. Похоже, вставлен "
+                "ключ от другого сервиса (например, GitHub 'ghp_...'). "
+                "Проверьте токен в «Настройки → Диаризация»: "
+                "https://huggingface.co/settings/tokens"
+            )
+        return True
 
     @staticmethod
     def _free_vram():

@@ -421,15 +421,39 @@ def project_shortcut_path() -> Path:
     return ROOT / "Запустить WhisperStenograff.lnk"
 
 
-def _make_shortcut(shortcut: Path, target: Path) -> bool:
-    """Create/refresh a single .lnk pointing at the launcher exe."""
+UNINSTALL_BAT = ROOT / "uninstall.bat"
+UNINSTALL_ICON = ROOT / "assets" / "launcher.ico"
+
+
+def uninstall_project_shortcut_path() -> Path:
+    return ROOT / "Удалить WhisperStenograff.lnk"
+
+
+def uninstall_desktop_shortcut_path() -> Path | None:
+    desktop = os.environ.get("USERPROFILE")
+    if not desktop:
+        return None
+    return Path(desktop) / "Desktop" / "Удалить WhisperStenograff.lnk"
+
+
+def _make_shortcut(
+    shortcut: Path,
+    target: Path,
+    icon: Path | None = None,
+    description: str = "WhisperStenograff — транскрибация аудио и видео",
+    minimized: bool = False,
+) -> bool:
+    """Create/refresh a single .lnk pointing at the given target."""
+    icon_loc = icon if icon and icon.exists() else target
+    window_style = 7 if minimized else 1
     ps_script = (
         f'$WshShell = New-Object -ComObject WScript.Shell; '
         f'$Shortcut = $WshShell.CreateShortcut("{shortcut}"); '
         f'$Shortcut.TargetPath = "{target}"; '
         f'$Shortcut.WorkingDirectory = "{target.parent}"; '
-        f'$Shortcut.IconLocation = "{target}"; '
-        f'$Shortcut.Description = "WhisperStenograff — транскрибация аудио и видео"; '
+        f'$Shortcut.IconLocation = "{icon_loc}"; '
+        f'$Shortcut.WindowStyle = {window_style}; '
+        f'$Shortcut.Description = "{description}"; '
         f'$Shortcut.Save()'
     )
     try:
@@ -474,7 +498,34 @@ def create_shortcuts():
     else:
         _make_shortcut(desktop_lnk, target)
 
+    _create_uninstall_shortcuts()
+
     log("Запускать WhisperStenograff: двойной клик по ярлыку (в папке проекта или на рабочем столе).")
+
+
+def _create_uninstall_shortcuts():
+    """Create 'Удалить WhisperStenograff' shortcuts pointing at uninstall.bat."""
+    if not UNINSTALL_BAT.exists():
+        log("Скрипт удаления uninstall.bat не найден — ярлык деинсталляции пропускаю.")
+        return
+
+    desc = "Полностью удалить WhisperStenograff (папка, кэш, модели и ярлыки)"
+
+    project_lnk = uninstall_project_shortcut_path()
+    if project_lnk.exists():
+        log(f"Ярлык удаления в папке проекта уже есть: {project_lnk.name}")
+    else:
+        _make_shortcut(project_lnk, UNINSTALL_BAT, icon=UNINSTALL_ICON,
+                       description=desc, minimized=True)
+
+    desktop_lnk = uninstall_desktop_shortcut_path()
+    if desktop_lnk is None:
+        log("Не удалось определить путь к рабочему столу — ярлык удаления на столе пропускаю.")
+    elif desktop_lnk.exists():
+        log("Ярлык удаления на рабочем столе уже есть.")
+    else:
+        _make_shortcut(desktop_lnk, UNINSTALL_BAT, icon=UNINSTALL_ICON,
+                       description=desc, minimized=True)
 
 
 def verify_cuda() -> bool:

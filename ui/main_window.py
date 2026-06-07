@@ -11,7 +11,8 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
-    QPushButton, QMessageBox, QLabel, QSpinBox, QCheckBox, QButtonGroup, QFrame,
+    QPushButton, QMessageBox, QLabel, QSpinBox, QCheckBox, QComboBox, QFrame,
+    QScrollArea,
 )
 
 from transcribe import TranscribeConfig, TranscribeResult, overall_progress
@@ -22,8 +23,7 @@ from ui.progress_card import ProgressCard
 from ui.audio_player import AudioPlayer
 from ui.result_editor import ResultEditor
 from ui.settings_dialog import (
-    SettingsDialog, CONFIG_PATH, DEFAULTS, PRESETS, PRESET_LABELS, PRESET_ORDER,
-    preset_from_config,
+    SettingsDialog, CONFIG_PATH, DEFAULTS, MODEL_CHOICES,
 )
 from ui.worker import TranscribeWorker
 from ui.exporters import (
@@ -80,6 +80,7 @@ class MainWindow(QMainWindow):
         self._queue_errors: list[str] = []
         self._file_start_time: float = 0.0
         self._active_index: int = -1
+        self._loading: bool = False
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -106,7 +107,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- UI build
     def _build_left_panel(self) -> QWidget:
         left = QWidget()
-        left.setFixedWidth(320)
+        left.setFixedWidth(360)
         layout = QVBoxLayout(left)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
@@ -114,51 +115,14 @@ class MainWindow(QMainWindow):
         self._file_queue = FileQueuePanel()
         layout.addWidget(self._file_queue, stretch=1)
 
-        quick = QWidget()
-        ql = QVBoxLayout(quick)
-        ql.setContentsMargins(0, 0, 0, 0)
-        ql.setSpacing(8)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(self._build_settings_panel())
+        layout.addWidget(scroll, stretch=1)
 
-        ql.addWidget(QLabel("Быстрые настройки"))
-
-        # Presets (segmented, exclusive).
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(4)
-        self._preset_group = QButtonGroup(self)
-        self._preset_group.setExclusive(True)
-        self._preset_buttons: dict[str, QPushButton] = {}
-        for key in PRESET_ORDER:
-            btn = QPushButton(PRESET_LABELS[key])
-            btn.setObjectName("presetBtn")
-            btn.setCheckable(True)
-            btn.clicked.connect(lambda _=False, k=key: self._on_preset_selected(k))
-            self._preset_group.addButton(btn)
-            self._preset_buttons[key] = btn
-            preset_row.addWidget(btn)
-        ql.addLayout(preset_row)
-
-        self._preset_hint = QLabel("")
-        self._preset_hint.setObjectName("subtext")
-        ql.addWidget(self._preset_hint)
-
-        # Speakers.
-        sp_row = QHBoxLayout()
-        sp_row.addWidget(QLabel("Спикеры:"))
-        self._auto_speakers = QCheckBox("Авто")
-        self._auto_speakers.setChecked(True)
-        self._auto_speakers.toggled.connect(self._on_auto_speakers)
-        sp_row.addWidget(self._auto_speakers)
-        self._q_speakers = QSpinBox()
-        self._q_speakers.setRange(1, 20)
-        self._q_speakers.setValue(2)
-        self._q_speakers.setEnabled(False)
-        sp_row.addWidget(self._q_speakers)
-        sp_row.addStretch()
-        ql.addLayout(sp_row)
-
-        layout.addWidget(quick)
-
-        settings_btn = QPushButton("Настройки")
+        settings_btn = QPushButton("Дополнительно (токен, папка вывода)")
         settings_btn.clicked.connect(self._on_open_settings)
         layout.addWidget(settings_btn)
 
@@ -168,6 +132,124 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._start_btn)
 
         return left
+
+    def _build_settings_panel(self) -> QWidget:
+        """Inline technical settings with a short hardware note under each one.
+
+        These are the source of truth for a run; every change is saved to the
+        config file so it persists and stays in sync with the full dialog.
+        """
+        panel = QWidget()
+        col = QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(4)
+
+        title = QLabel("Настройки распознавания")
+        title.setObjectName("heading")
+        col.addWidget(title)
+
+        # --- Model ---
+        self._model = QComboBox()
+        for value, label in MODEL_CHOICES:
+            self._model.addItem(label, value)
+        self._model.currentIndexChanged.connect(self._persist_quick)
+        self._add_field(
+            col, "Модель",
+            self._model,
+            "Крупнее модель — точнее текст, но дольше и больше памяти. "
+            "large-v3 — максимум качества; turbo — почти то же, заметно быстрее; "
+            "medium/small/tiny — для слабого железа и черновиков.",
+        )
+
+        # --- Language ---
+        self._lang = QComboBox()
+        self._lang.addItems(["ru", "en", "de", "fr", "es", "zh", "ja", "ko", "uk", "ar"])
+        self._lang.setEditable(True)
+        self._lang.currentTextChanged.connect(self._persist_quick)
+        self._add_field(
+            col, "Язык речи",
+            self._lang,
+            "Язык в файле (код: ru, en, de…). Можно вписать свой.",
+        )
+
+        # --- Device ---
+        self._device = QComboBox()
+        self._device.addItems(["cuda", "cpu"])
+        self._device.currentTextChanged.connect(self._persist_quick)
+        self._add_field(
+            col, "Устройство",
+            self._device,
+            "cuda — видеокарта NVIDIA (быстро, нужна поддержка CUDA). "
+            "cpu — без GPU: работает везде, но в разы медленнее.",
+        )
+
+        # --- Precision ---
+        self._compute = QComboBox()
+        self._compute.addItems(["float16", "int8", "float32"])
+        self._compute.currentTextChanged.connect(self._persist_quick)
+        self._add_field(
+            col, "Точность вычислений",
+            self._compute,
+            "float16 — для GPU (быстро, умеренная память). "
+            "int8 — экономит память (подходит для CPU и слабых GPU). "
+            "float32 — максимальная совместимость, самая медленная.",
+        )
+
+        # --- Batch size ---
+        self._batch = QSpinBox()
+        self._batch.setRange(1, 32)
+        self._batch.setValue(4)
+        self._batch.valueChanged.connect(self._persist_quick)
+        self._add_field(
+            col, "Размер батча",
+            self._batch,
+            "Сколько кусков аудио обрабатывать разом. Больше — быстрее, "
+            "но требует больше видеопамяти/ОЗУ. При ошибках нехватки памяти "
+            "ставьте 1–2.",
+        )
+
+        # --- Diarization ---
+        self._diarize_check = QCheckBox("Разделять по спикерам")
+        self._diarize_check.setChecked(True)
+        self._diarize_check.toggled.connect(self._on_diarize_toggled)
+        col.addWidget(self._diarize_check)
+
+        sp_row = QHBoxLayout()
+        sp_row.setContentsMargins(0, 0, 0, 0)
+        sp_row.addWidget(QLabel("Спикеры:"))
+        self._auto_speakers = QCheckBox("Авто")
+        self._auto_speakers.setChecked(True)
+        self._auto_speakers.toggled.connect(self._on_auto_speakers)
+        sp_row.addWidget(self._auto_speakers)
+        self._q_speakers = QSpinBox()
+        self._q_speakers.setRange(1, 20)
+        self._q_speakers.setValue(2)
+        self._q_speakers.setEnabled(False)
+        self._q_speakers.valueChanged.connect(self._persist_quick)
+        sp_row.addWidget(self._q_speakers)
+        sp_row.addStretch()
+        col.addLayout(sp_row)
+
+        diar_hint = QLabel(
+            "Кто что сказал. Нужен бесплатный токен Hugging Face "
+            "(вкладка «Дополнительно»). «Авто» — определить число спикеров само, "
+            "или задайте точное число."
+        )
+        diar_hint.setObjectName("subtext")
+        diar_hint.setWordWrap(True)
+        col.addWidget(diar_hint)
+
+        return panel
+
+    def _add_field(self, layout, title: str, control: QWidget, hint: str):
+        label = QLabel(title)
+        label.setStyleSheet("font-weight: 600;")
+        layout.addWidget(label)
+        layout.addWidget(control)
+        hint_label = QLabel(hint)
+        hint_label.setObjectName("subtext")
+        hint_label.setWordWrap(True)
+        layout.addWidget(hint_label)
 
     def _build_right_panel(self) -> QWidget:
         right = QWidget()
@@ -230,40 +312,67 @@ class MainWindow(QMainWindow):
     # ----------------------------------------------------------- config glue
     def _apply_saved_config(self):
         cfg = _load_config()
-        active = preset_from_config(cfg)
-        for key, btn in self._preset_buttons.items():
-            btn.setChecked(key == active)
-        self._preset_hint.setText(
-            "" if active else "Свои настройки (заданы в «Настройках»)"
-        )
+        self._loading = True
+        idx = self._model.findData(cfg.get("model", "large-v3"))
+        if idx >= 0:
+            self._model.setCurrentIndex(idx)
+        self._lang.setCurrentText(cfg.get("language", "ru"))
+        idx = self._device.findText(cfg.get("device", "cuda"))
+        if idx >= 0:
+            self._device.setCurrentIndex(idx)
+        idx = self._compute.findText(cfg.get("compute_type", "float16"))
+        if idx >= 0:
+            self._compute.setCurrentIndex(idx)
+        self._batch.setValue(cfg.get("batch_size", 4))
+        self._diarize_check.setChecked(cfg.get("diarize", True))
         speakers = cfg.get("speakers", 0)
         if speakers and speakers > 0:
             self._auto_speakers.setChecked(False)
             self._q_speakers.setValue(speakers)
         else:
             self._auto_speakers.setChecked(True)
+        self._loading = False
+        self._update_speaker_enabled()
 
-    def _on_preset_selected(self, key: str):
+    def _persist_quick(self, *_):
+        if getattr(self, "_loading", False):
+            return
         cfg = _load_config()
-        cfg.update(PRESETS[key])
-        cfg["preset"] = key
+        cfg["model"] = self._model.currentData()
+        cfg["language"] = self._lang.currentText().strip() or "ru"
+        cfg["device"] = self._device.currentText()
+        cfg["compute_type"] = self._compute.currentText()
+        cfg["batch_size"] = self._batch.value()
+        cfg["diarize"] = self._diarize_check.isChecked()
+        cfg["speakers"] = (
+            0 if self._auto_speakers.isChecked() else self._q_speakers.value()
+        )
         _save_config(cfg)
-        self._preset_hint.setText("")
 
-    def _on_auto_speakers(self, checked: bool):
-        self._q_speakers.setEnabled(not checked)
+    def _on_diarize_toggled(self, _checked: bool):
+        self._update_speaker_enabled()
+        self._persist_quick()
+
+    def _on_auto_speakers(self, _checked: bool):
+        self._update_speaker_enabled()
+        self._persist_quick()
+
+    def _update_speaker_enabled(self):
+        on = self._diarize_check.isChecked()
+        self._auto_speakers.setEnabled(on)
+        self._q_speakers.setEnabled(on and not self._auto_speakers.isChecked())
 
     def _build_config(self) -> TranscribeConfig:
-        cfg = _load_config()
+        cfg = _load_config()  # hf_token and output_dir still live in the dialog
         num_speakers = None if self._auto_speakers.isChecked() else self._q_speakers.value()
         return TranscribeConfig(
-            model_name=cfg.get("model", "large-v3"),
-            language=cfg.get("language", "ru"),
-            device=cfg.get("device", "cuda"),
-            compute_type=cfg.get("compute_type", "float16"),
-            batch_size=cfg.get("batch_size", 4),
+            model_name=self._model.currentData(),
+            language=self._lang.currentText().strip() or "ru",
+            device=self._device.currentText(),
+            compute_type=self._compute.currentText(),
+            batch_size=self._batch.value(),
             num_speakers=num_speakers,
-            diarize=cfg.get("diarize", True),
+            diarize=self._diarize_check.isChecked(),
             hf_token=cfg.get("hf_token") or None,
             output_dir=Path(cfg.get("output_dir", str(DEFAULTS["output_dir"]))),
         )
@@ -445,10 +554,14 @@ class MainWindow(QMainWindow):
     def _set_running(self, running: bool):
         self._start_btn.setEnabled(not running)
         self._file_queue.set_enabled(not running)
-        self._auto_speakers.setEnabled(not running)
-        self._q_speakers.setEnabled(not running and not self._auto_speakers.isChecked())
-        for btn in self._preset_buttons.values():
-            btn.setEnabled(not running)
+        for w in (self._model, self._lang, self._device, self._compute,
+                  self._batch, self._diarize_check):
+            w.setEnabled(not running)
+        if running:
+            self._auto_speakers.setEnabled(False)
+            self._q_speakers.setEnabled(False)
+        else:
+            self._update_speaker_enabled()
 
     def _update_start_btn(self):
         self._start_btn.setEnabled(len(self._file_queue.files) > 0)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Signal, Qt, QUrl
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QWidget, QPushButton,
     QListWidget, QListWidgetItem, QFileDialog, QLabel, QProgressBar,
@@ -49,32 +50,73 @@ def _fmt_dur(seconds: float) -> str:
     return f"{m}:{s:02d}"
 
 
+class _ElidedLabel(QLabel):
+    """QLabel that shows '…' in the middle when the text is too wide.
+
+    Middle elision keeps both the start of the name and its extension visible,
+    so long file names stay recognisable. The full name is always in a tooltip.
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full = text
+        self.setToolTip(text)
+        self._render()
+
+    def setText(self, text: str):  # noqa: N802 (Qt naming)
+        self._full = text
+        self.setToolTip(text)
+        self._render()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._render()
+
+    def _render(self):
+        fm = QFontMetrics(self.font())
+        elided = fm.elidedText(
+            self._full, Qt.TextElideMode.ElideMiddle, max(0, self.width() - 2)
+        )
+        super().setText(elided)
+
+
 class _FileRow(QWidget):
-    """Row widget: status dot, file name, duration, inline progress bar."""
+    """Card-style row: status icon + file name, then status text + duration,
+    with an inline progress bar while the file is being processed."""
 
     def __init__(self, name: str, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 4, 6, 4)
-        layout.setSpacing(3)
+        layout.setContentsMargins(8, 7, 8, 7)
+        layout.setSpacing(4)
 
         top = QHBoxLayout()
         top.setSpacing(8)
         self._icon = QLabel(_STATUS_ICONS[FileStatus.PENDING])
-        self._icon.setFixedWidth(14)
+        self._icon.setFixedWidth(16)
         self._icon.setStyleSheet(f"color: {_STATUS_COLORS[FileStatus.PENDING]};")
         top.addWidget(self._icon)
 
-        self._name = QLabel(name)
-        self._name.setToolTip(name)
+        self._name = _ElidedLabel(name)
+        self._name.setStyleSheet("font-size: 13px; font-weight: 600; color: #cdd6f4;")
         top.addWidget(self._name, stretch=1)
+        layout.addLayout(top)
 
+        meta = QHBoxLayout()
+        meta.setSpacing(8)
+        meta.setContentsMargins(24, 0, 0, 0)
+        self._status = QLabel(FileStatus.PENDING)
+        self._status.setStyleSheet(
+            f"color: {_STATUS_COLORS[FileStatus.PENDING]}; font-size: 11px;"
+        )
+        meta.addWidget(self._status)
+        meta.addStretch()
         self._dur = QLabel("")
         self._dur.setObjectName("subtext")
-        top.addWidget(self._dur)
-        layout.addLayout(top)
+        meta.addWidget(self._dur)
+        layout.addLayout(meta)
 
         self._bar = QProgressBar()
         self._bar.setRange(0, 100)
@@ -85,15 +127,17 @@ class _FileRow(QWidget):
         layout.addWidget(self._bar)
 
     def set_status(self, status: str):
+        color = _STATUS_COLORS.get(status, "#6c7086")
         self._icon.setText(_STATUS_ICONS.get(status, "•"))
-        self._icon.setStyleSheet(f"color: {_STATUS_COLORS.get(status, '#6c7086')};")
+        self._icon.setStyleSheet(f"color: {color};")
+        self._status.setText(status)
+        self._status.setStyleSheet(f"color: {color}; font-size: 11px;")
         if status == FileStatus.PROCESSING:
             self._bar.setVisible(True)
-        elif status == FileStatus.PENDING:
-            self._bar.setVisible(False)
-            self._bar.setValue(0)
         else:
             self._bar.setVisible(False)
+            if status == FileStatus.PENDING:
+                self._bar.setValue(0)
 
     def set_progress(self, frac: float):
         self._bar.setVisible(True)
@@ -305,7 +349,11 @@ class FileQueuePanel(QWidget):
             self._rows.append(row)
 
             item = QListWidgetItem()
-            item.setSizeHint(row.sizeHint())
+            # Fixed, comfortable height: two text lines + room for the inline
+            # progress bar, so names are readable and rows never collapse.
+            hint = row.sizeHint()
+            hint.setHeight(58)
+            item.setSizeHint(hint)
             self._list.addItem(item)
             self._list.setItemWidget(item, row)
 

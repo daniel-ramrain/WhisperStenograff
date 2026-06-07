@@ -253,12 +253,18 @@ QListWidget {
     padding: 4px;
 }
 QListWidget::item {
-    padding: 6px 8px;
-    border-radius: 4px;
-    margin: 2px;
+    border-radius: 6px;
+    margin: 3px 2px;
+    background-color: #1e1e2e;
+    border: 1px solid #313244;
+}
+QListWidget::item:hover {
+    background-color: #262636;
+    border-color: #45475a;
 }
 QListWidget::item:selected {
-    background-color: #45475a;
+    background-color: #313a5a;
+    border: 1px solid #89b4fa;
 }
 
 QCheckBox {
