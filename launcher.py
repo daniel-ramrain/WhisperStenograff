@@ -61,6 +61,15 @@ PYTORCH_PKGS = ["torch==2.8.0", "torchaudio==2.8.0", "torchvision==0.23.0"]
 MAIN_PKGS = ["whisperx", "PySide6", "python-docx"]
 EXTRA_PKGS = ["hf_xet"]
 
+# Network resilience for pip: default --timeout=15s kills 3 GB downloads on any
+# stall. We force a generous read timeout and let pip resume partial downloads
+# (--resume-retries needs pip >= 24.0, which we ensure by upgrading pip first).
+PIP_NET_ARGS = [
+    "--timeout", "300",
+    "--retries", "10",
+    "--resume-retries", "20",
+]
+
 MIN_FREE_GB = 12
 
 _log_fp = None
@@ -278,6 +287,9 @@ def mark_step(name: str):
 def run_pip(args: list[str], desc: str, check: bool = True) -> int:
     log(f"{desc}...")
     cmd = [str(VENV_PIP)] + args + [f"--cache-dir={CACHE_DIR}", "--no-input"]
+    # Network-tolerant flags only make sense for download-heavy subcommands.
+    if args and args[0] in ("install", "download", "wheel"):
+        cmd += PIP_NET_ARGS
     log(f"  $ {' '.join(cmd)}")
 
     proc = subprocess.Popen(
@@ -292,6 +304,8 @@ def run_pip(args: list[str], desc: str, check: bool = True) -> int:
         log(f"ОШИБКА: {desc} (код {proc.returncode})")
         free = free_gb(ROOT)
         log(f"  Свободно сейчас: {free:.1f} ГБ")
+        log("  Если это сетевой таймаут (read timed out / ReadTimeoutError) —")
+        log("  просто перезапустите EXE: pip продолжит докачку с того же места.")
         return proc.returncode
     return 0
 
@@ -337,6 +351,18 @@ def install_dependencies() -> bool:
     log("=" * 50)
     log("  Установка зависимостей")
     log("=" * 50)
+
+    # Make sure venv pip supports --resume-retries (pip >= 24.0). This also
+    # gives us the latest network stack with better retry behaviour. We do not
+    # mark this as a step — it is cheap and idempotent.
+    if not step_done("pip_upgrade"):
+        rc = run_pip(
+            ["install", "--upgrade", "pip"],
+            "Шаг 0/4 — обновление pip (для устойчивой докачки)",
+            check=False,
+        )
+        if rc == 0:
+            mark_step("pip_upgrade")
 
     if not step_done("pytorch"):
         if free_gb(ROOT) < 6:

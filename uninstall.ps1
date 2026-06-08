@@ -14,28 +14,75 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 
+function Show-Confirm($title, $msg) {
+    # Try WinForms first (always present on a stock Windows install).
+    try {
+        Add-Type -AssemblyName System.Windows.Forms | Out-Null
+        $result = [System.Windows.Forms.MessageBox]::Show(
+            $msg, $title,
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button2,
+            [System.Windows.Forms.MessageBoxOptions]::DefaultDesktopOnly
+        )
+        return ($result -eq [System.Windows.Forms.DialogResult]::Yes)
+    } catch { }
+
+    # Fallback 1: WPF MessageBox.
+    try {
+        Add-Type -AssemblyName PresentationFramework | Out-Null
+        $r = [System.Windows.MessageBox]::Show($msg, $title, 'YesNo', 'Warning')
+        return ($r -eq 'Yes')
+    } catch { }
+
+    # Fallback 2: COM dialog (works even on stripped Windows installs).
+    try {
+        $sh = New-Object -ComObject WScript.Shell
+        # 4 = Yes/No, 48 = warning icon, 4096 = system modal/topmost
+        $r = $sh.Popup($msg, 0, $title, 4 + 48 + 4096)
+        return ($r -eq 6)  # 6 = Yes
+    } catch { }
+
+    # Last resort: plain console prompt.
+    Write-Host ""
+    Write-Host $title -ForegroundColor Yellow
+    Write-Host $msg
+    $a = Read-Host "Удалить? Введите Y для подтверждения"
+    return ($a -match '^[YyДд]')
+}
+
 # --------------------------------------------------------------- stage 1: ask
 if (-not $Run) {
     $proj = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-    Add-Type -AssemblyName PresentationFramework | Out-Null
+    Write-Host ""
+    Write-Host "  WhisperStenograff — удаление" -ForegroundColor Cyan
+    Write-Host "  Папка: $proj"
+    Write-Host ""
+
     $msg = "Полностью удалить WhisperStenograff?`n`n" +
            "Папка:`n$proj`n`n" +
            "Будут удалены виртуальное окружение, модели, кэш, логи, " +
            "результаты и все ярлыки. Действие необратимо."
-    $answer = [System.Windows.MessageBox]::Show(
-        $msg, "Удаление WhisperStenograff", 'YesNo', 'Warning')
-    if ($answer -ne 'Yes') { return }
+    $confirmed = Show-Confirm "Удаление WhisperStenograff" $msg
+    if (-not $confirmed) {
+        Write-Host "  Отменено пользователем."
+        Start-Sleep -Seconds 1
+        return
+    }
+
+    Write-Host "  Удаление запущено в фоне..."
 
     $tmp = Join-Path $env:TEMP ("ws_uninstall_" + [guid]::NewGuid().ToString('N') + ".ps1")
     Copy-Item -LiteralPath $MyInvocation.MyCommand.Path -Destination $tmp -Force
 
-    # Relaunch from TEMP. WorkingDirectory must be OUTSIDE the project so its
-    # folder handle does not block deletion.
-    Start-Process -FilePath 'powershell.exe' -WorkingDirectory $env:TEMP -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+    # Relaunch from TEMP, hidden. WorkingDirectory must be OUTSIDE the project
+    # so its folder handle does not block deletion.
+    Start-Process -FilePath 'powershell.exe' -WorkingDirectory $env:TEMP -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass',
         '-File', "`"$tmp`"", '-Run', '-Proj', "`"$proj`""
     )
+    Start-Sleep -Seconds 1
     return
 }
 

@@ -1,6 +1,8 @@
 @echo off
 rem WhisperStenograff uninstaller launcher.
-rem Hands off to uninstall.ps1, which shows a confirmation dialog and then
-rem removes the entire project folder and shortcuts from outside the folder.
-start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0uninstall.ps1"
+rem Stage 1 (this window) shows the confirmation dialog and a tiny console so
+rem the user always sees something happening even if the dialog assemblies
+rem fail to load. Stage 2 (the actual deletion) is relaunched hidden from %TEMP%.
+title WhisperStenograff - Удаление
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall.ps1"
 exit /b 0
