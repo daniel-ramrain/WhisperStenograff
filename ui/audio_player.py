@@ -54,11 +54,12 @@ class AudioPlayer(QWidget):
         self._video = None
         if AUDIO_AVAILABLE:
             self._video = QVideoWidget(self)
-            self._video.setMinimumHeight(180)
-            self._video.setMaximumHeight(360)
+            # Min height keeps the picture usable; no hard max so the user can
+            # enlarge it by dragging the splitter divider above the player.
+            self._video.setMinimumHeight(140)
             self._video.setStyleSheet("background-color: #000000; border-radius: 6px;")
             self._video.setVisible(False)
-            outer.addWidget(self._video)
+            outer.addWidget(self._video, stretch=1)
 
         # --- Transport row ---
         transport = QHBoxLayout()

@@ -16,7 +16,9 @@ import paths  # noqa: F401  # redirects model caches into the project before tor
 
 import argparse
 import gc
+import hashlib
 import inspect
+import json
 import logging
 import os
 import sys
@@ -36,11 +38,66 @@ VIDEO_EXTENSIONS = {".mp4", ".webm", ".mkv", ".avi", ".mov"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".wma", ".aac", ".opus"}
 SUPPORTED_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
+# Intermediate transcription results are checkpointed here so that a crash or a
+# failure in a later step (alignment/diarization) does not throw away the most
+# expensive work (the transcription itself).
+CHECKPOINT_DIR = Path(__file__).resolve().parent / "tmp" / "checkpoints"
+
+
+def _mem_line() -> str:
+    """Short VRAM/RAM snapshot for the log. Best effort, never raises."""
+    parts = []
+    try:
+        if torch.cuda.is_available():
+            free_b, total_b = torch.cuda.mem_get_info()
+            used = (total_b - free_b) / 1e9
+            parts.append(f"VRAM {used:.1f}/{total_b / 1e9:.1f} ГБ")
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        class _MS(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        m = _MS()
+        m.dwLength = ctypes.sizeof(_MS)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        avail = m.ullAvailPhys / 1e9
+        total = m.ullTotalPhys / 1e9
+        parts.append(f"RAM {total - avail:.1f}/{total:.1f} ГБ занято")
+    except Exception:
+        pass
+    return " | ".join(parts) if parts else "n/d"
+
 
 def is_video_file(path) -> bool:
     """True if the path looks like a video container (for preview purposes)."""
     from pathlib import Path as _P
     return _P(path).suffix.lower() in VIDEO_EXTENSIONS
+
+
+_MEMORY_MARKERS = (
+    "out of memory", "cuda out of memory", "cuda error: out of memory",
+    "cublas", "cudnn", "bad_alloc", "bad allocation", "cudamalloc",
+    "not enough memory", "defaultcpuallocator", "can't allocate memory",
+    "failed to allocate memory", "mkl_malloc", "alloc failed",
+    "paging file is too small", "[enforce fail",
+)
+
+
+def is_memory_error(exc: BaseException) -> bool:
+    """True if the exception looks like an out-of-memory / allocation failure."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(m in text for m in _MEMORY_MARKERS)
 
 
 def describe_error(exc: BaseException) -> str:
@@ -50,14 +107,7 @@ def describe_error(exc: BaseException) -> str:
     concrete list of things to try; everything else falls back to the raw text.
     """
     text = f"{type(exc).__name__}: {exc}".lower()
-    memory_markers = (
-        "out of memory", "cuda out of memory", "cuda error: out of memory",
-        "cublas", "cudnn", "bad_alloc", "bad allocation", "cudamalloc",
-        "not enough memory", "defaultcpuallocator", "can't allocate memory",
-        "failed to allocate memory", "mkl_malloc", "alloc failed",
-        "paging file is too small", "[enforce fail",
-    )
-    if any(m in text for m in memory_markers):
+    if any(m in text for m in _MEMORY_MARKERS):
         return (
             "Не хватило памяти (видеопамяти GPU или ОЗУ) для обработки этого файла.\n\n"
             "Что можно сделать:\n"
@@ -163,7 +213,11 @@ class TranscribeConfig:
             logger.warning("CUDA not available, falling back to CPU")
             self.device = "cpu"
             self.compute_type = "float32"
+        # Note: float32 on CUDA is memory-hungry but a valid user choice; we no
+        # longer override it silently. The GUI runs a pre-flight memory check and
+        # asks for confirmation before lowering quality (see ui/hardware.py).
         if self.device == "cpu" and self.compute_type == "float16":
+            # float16 simply is not supported by ctranslate2 on CPU.
             logger.warning("float16 is not supported on CPU, switching to int8")
             self.compute_type = "int8"
 
@@ -198,7 +252,25 @@ CancelCallback = Optional[Callable[[], bool]]
 # ---------------------------------------------------------------------------
 
 class TranscribeEngine:
-    """Stateless transcription engine. Each call to `run()` is independent."""
+    """Transcription engine that reuses heavy models across files.
+
+    The Whisper, alignment and diarization models are loaded lazily on the first
+    `run()` and cached afterwards. Reloading the large Whisper model for every
+    file in a queue is both slow and the cause of out-of-memory crashes on the
+    second file: ctranslate2 allocates the model in system RAM (Intel MKL) during
+    load, and a back-to-back multi-gigabyte allocation fails before the previous
+    one is returned to the OS. Loading once and reusing avoids that entirely.
+
+    Call `unload()` once the whole batch is done to release all models.
+    """
+
+    def __init__(self):
+        self._whisper = None
+        self._whisper_key = None
+        self._align_cache = None  # (align_model, metadata); not the _align method
+        self._align_key = None
+        self._diarizer = None
+        self._diarizer_key = None
 
     def run(
         self,
@@ -210,33 +282,57 @@ class TranscribeEngine:
         t_start = time.time()
         warnings: list[str] = []
 
+        logger.info("Файл: %s | модель=%s | устройство=%s/%s | батч=%d | "
+                    "диаризация=%s", input_path.name, config.model_name,
+                    config.device, config.compute_type, config.batch_size,
+                    "да" if config.diarize else "нет")
+        logger.info("Память перед обработкой: %s", _mem_line())
+
         self._check_cancel(should_stop)
+        t_step = time.time()
         self._report(on_progress, Step.LOAD_AUDIO, 0.0, "Loading audio...")
         audio = whisperx.load_audio(str(input_path))
         duration_audio = len(audio) / 16_000
         self._report(on_progress, Step.LOAD_AUDIO, 1.0,
                      f"Audio loaded ({duration_audio:.0f}s)")
+        logger.info("Шаг «загрузка аудио»: %.1f с (длительность аудио %.0f с)",
+                    time.time() - t_step, duration_audio)
 
         self._check_cancel(should_stop)
+        t_step = time.time()
         self._report(on_progress, Step.TRANSCRIBE, 0.0,
                      f"Transcribing with {config.model_name}...")
-        raw = self._transcribe(audio, config, on_progress)
-        self._report(on_progress, Step.TRANSCRIBE, 1.0,
-                     f"Transcribed — {len(raw['segments'])} segments")
+        raw = self._load_checkpoint(input_path, config)
+        if raw is not None:
+            logger.info("Найден чекпоинт транскрибации — пропускаю распознавание")
+            self._report(on_progress, Step.TRANSCRIBE, 1.0,
+                         f"Restored from checkpoint — {len(raw['segments'])} segments")
+        else:
+            raw = self._transcribe(audio, config, on_progress, should_stop)
+            self._save_checkpoint(input_path, config, raw)
+            self._report(on_progress, Step.TRANSCRIBE, 1.0,
+                         f"Transcribed — {len(raw['segments'])} segments")
+        logger.info("Шаг «транскрибация»: %.1f с, сегментов: %d | память: %s",
+                    time.time() - t_step, len(raw["segments"]), _mem_line())
 
         self._check_cancel(should_stop)
+        t_step = time.time()
         self._report(on_progress, Step.ALIGN, 0.0, "Aligning words...")
         aligned = self._align(audio, raw, config)
         self._report(on_progress, Step.ALIGN, 1.0, "Alignment complete")
+        logger.info("Шаг «выравнивание»: %.1f с", time.time() - t_step)
 
         if config.diarize and self._resolve_hf_token(config):
             self._check_cancel(should_stop)
+            t_step = time.time()
             self._report(on_progress, Step.DIARIZE, 0.0, "Diarizing speakers...")
             try:
                 aligned = self._diarize(audio, aligned, config)
                 n_speakers = len({s.get("speaker") for s in aligned["segments"]})
                 self._report(on_progress, Step.DIARIZE, 1.0,
                              f"Diarization complete — {n_speakers} speaker(s)")
+                logger.info("Шаг «диаризация»: %.1f с, спикеров: %d",
+                            time.time() - t_step, n_speakers)
             except TranscriptionCancelled:
                 raise
             except Exception as exc:
@@ -256,25 +352,29 @@ class TranscribeEngine:
         result = self._build_result(aligned, config.language, duration_audio)
         result.warnings = warnings
         result.duration_processing = time.time() - t_start
+        # Whole pipeline succeeded — the checkpoint is no longer needed.
+        self._clear_checkpoint(input_path, config)
+        logger.info("Готово за %.1f с | память после: %s",
+                    result.duration_processing, _mem_line())
         return result
 
     # -- pipeline steps --
 
     def _transcribe(self, audio, config: TranscribeConfig,
-                    on_progress: ProgressCallback) -> dict:
-        model = whisperx.load_model(
-            config.model_name,
-            device=config.device,
-            compute_type=config.compute_type,
-            language=config.language,
-        )
+                    on_progress: ProgressCallback,
+                    should_stop: CancelCallback = None) -> dict:
+        model = self._load_whisper(config)
 
         last_pct = -1
 
         def _on_chunk(percent: float):
             # whisperX reports 0..100 across speech chunks; throttle to whole
-            # percents to avoid redundant signal/redraw churn.
+            # percents to avoid redundant signal/redraw churn. Also the only
+            # place we can honour a cancel request *inside* the long transcribe
+            # step, so the user does not have to wait for it to finish.
             nonlocal last_pct
+            if should_stop and should_stop():
+                raise TranscriptionCancelled()
             pct = int(percent)
             if pct != last_pct:
                 last_pct = pct
@@ -289,26 +389,18 @@ class TranscribeEngine:
             kwargs["progress_callback"] = _on_chunk
 
         result = model.transcribe(audio, **kwargs)
-        del model
-        self._free_vram()
         return result
 
     def _align(self, audio, raw: dict, config: TranscribeConfig) -> dict:
-        align_model, metadata = whisperx.load_align_model(
-            language_code=config.language, device=config.device,
-        )
+        align_model, metadata = self._load_align(config)
         result = whisperx.align(
             raw["segments"], align_model, metadata,
             audio, config.device, return_char_alignments=False,
         )
-        del align_model
-        self._free_vram()
         return result
 
     def _diarize(self, audio, aligned: dict, config: TranscribeConfig) -> dict:
-        pipeline = DiarizationPipeline(
-            token=config.hf_token, device=config.device,
-        )
+        pipeline = self._load_diarizer(config)
         diarize_result = pipeline(
             audio,
             num_speakers=config.num_speakers,
@@ -316,9 +408,111 @@ class TranscribeEngine:
             max_speakers=config.max_speakers,
         )
         result = assign_word_speakers(diarize_result, aligned)
-        del pipeline
-        self._free_vram()
         return result
+
+    # -- model cache --
+
+    def _load_whisper(self, config: TranscribeConfig):
+        key = (config.model_name, config.device, config.compute_type,
+               config.language)
+        if self._whisper is None or self._whisper_key != key:
+            self._release_whisper()
+            self._whisper = whisperx.load_model(
+                config.model_name,
+                device=config.device,
+                compute_type=config.compute_type,
+                language=config.language,
+            )
+            self._whisper_key = key
+        return self._whisper
+
+    def _load_align(self, config: TranscribeConfig):
+        key = (config.language, config.device)
+        if self._align_cache is None or self._align_key != key:
+            self._release_align()
+            self._align_cache = whisperx.load_align_model(
+                language_code=config.language, device=config.device,
+            )
+            self._align_key = key
+        return self._align_cache
+
+    def _load_diarizer(self, config: TranscribeConfig):
+        key = (config.device, config.hf_token)
+        if self._diarizer is None or self._diarizer_key != key:
+            self._release_diarizer()
+            self._diarizer = DiarizationPipeline(
+                token=config.hf_token, device=config.device,
+            )
+            self._diarizer_key = key
+        return self._diarizer
+
+    def unload(self):
+        """Release every cached model and free GPU/CPU memory.
+
+        Call this once after a whole batch of files has been processed.
+        """
+        self._release_whisper()
+        self._release_align()
+        self._release_diarizer()
+        self._free_vram()
+
+    def _release_whisper(self):
+        self._whisper = None
+        self._whisper_key = None
+
+    def _release_align(self):
+        self._align_cache = None
+        self._align_key = None
+
+    def _release_diarizer(self):
+        self._diarizer = None
+        self._diarizer_key = None
+
+    # -- checkpoints (resume the expensive transcription step) --
+
+    @staticmethod
+    def _checkpoint_path(input_path: Path, config: TranscribeConfig) -> Path:
+        try:
+            st = input_path.stat()
+            sig = f"{input_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|" \
+                  f"{config.model_name}|{config.language}"
+        except OSError:
+            sig = f"{input_path}|{config.model_name}|{config.language}"
+        digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:16]
+        return CHECKPOINT_DIR / f"{input_path.stem}.{digest}.json"
+
+    def _save_checkpoint(self, input_path: Path, config: TranscribeConfig,
+                         raw: dict):
+        try:
+            CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "segments": raw.get("segments", []),
+                "language": raw.get("language", config.language),
+            }
+            self._checkpoint_path(input_path, config).write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception as exc:
+            logger.debug("Не удалось сохранить чекпоинт: %s", exc)
+
+    def _load_checkpoint(self, input_path: Path,
+                         config: TranscribeConfig) -> Optional[dict]:
+        path = self._checkpoint_path(input_path, config)
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("segments"):
+                return data
+        except Exception as exc:
+            logger.debug("Чекпоинт повреждён, игнорирую: %s", exc)
+        return None
+
+    def _clear_checkpoint(self, input_path: Path, config: TranscribeConfig):
+        try:
+            self._checkpoint_path(input_path, config).unlink(missing_ok=True)
+        except Exception:
+            pass
 
     # -- helpers --
 

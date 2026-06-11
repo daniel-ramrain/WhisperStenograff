@@ -279,8 +279,29 @@ class FileQueuePanel(QWidget):
             self._statuses[i] = FileStatus.PENDING
             self._rows[i].set_status(FileStatus.PENDING)
 
+    @property
+    def statuses(self) -> list[str]:
+        return list(self._statuses)
+
+    def pending_indices(self) -> list[int]:
+        return [i for i, s in enumerate(self._statuses)
+                if s == FileStatus.PENDING]
+
+    def failed_indices(self) -> list[int]:
+        return [i for i, s in enumerate(self._statuses)
+                if s == FileStatus.ERROR]
+
+    def reset_to_pending(self, indices: list[int]):
+        for i in indices:
+            if 0 <= i < len(self._statuses):
+                self._statuses[i] = FileStatus.PENDING
+                self._rows[i].set_status(FileStatus.PENDING)
+
     def set_enabled(self, enabled: bool):
-        self._add_btn.setEnabled(enabled)
+        # While a run is in progress we still allow *adding* files (they simply
+        # queue up and are picked up after the current pass), but disable
+        # removing/clearing to avoid shifting indices the worker is using.
+        self._add_btn.setEnabled(True)
         self._remove_btn.setEnabled(enabled)
         self._clear_btn.setEnabled(enabled)
 

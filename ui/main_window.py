@@ -7,15 +7,15 @@ import logging
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, QByteArray
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
     QPushButton, QMessageBox, QLabel, QSpinBox, QCheckBox, QComboBox, QFrame,
-    QScrollArea,
+    QScrollArea, QSplitter,
 )
 
-from transcribe import TranscribeConfig, TranscribeResult, overall_progress
+from transcribe import TranscribeConfig, TranscribeResult, TranscribeEngine, overall_progress
 from ui.file_queue import FileQueuePanel, FileStatus
 from ui.log_panel import LogPanel
 from ui.collapsible import CollapsibleSection
@@ -29,8 +29,18 @@ from ui.worker import TranscribeWorker
 from ui.exporters import (
     export_all, export_txt, export_srt, export_docx, export_json,
 )
+from ui import queue_state
+from ui.hardware import get_memory_info, assess_config, format_memory_summary
+from ui.toast import SuccessToast
 
 logger = logging.getLogger(__name__)
+
+# Free the cached models after this much idle time so an open-but-unused window
+# does not keep several GB of VRAM/RAM reserved.
+_IDLE_UNLOAD_MS = 5 * 60 * 1000
+
+_COMPUTE_RU = {"float16": "точность float16", "int8": "точность int8",
+               "float32": "точность float32"}
 
 _STEP_LABELS = {
     "load_audio": "Загрузка аудио...",
@@ -74,6 +84,7 @@ class MainWindow(QMainWindow):
         self.resize(1300, 800)
 
         self._worker: TranscribeWorker | None = None
+        self._engine: TranscribeEngine | None = None
         self._current_results: dict[int, TranscribeResult] = {}
         self._active_result_index: int = -1
         self._queue_warnings: list[str] = []
@@ -81,6 +92,11 @@ class MainWindow(QMainWindow):
         self._file_start_time: float = 0.0
         self._active_index: int = -1
         self._loading: bool = False
+
+        # Idle timer that frees the cached models after inactivity.
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._unload_engine)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -96,6 +112,7 @@ class MainWindow(QMainWindow):
         root_logger.setLevel(logging.INFO)
 
         self._file_queue.files_changed.connect(self._update_start_btn)
+        self._file_queue.files_changed.connect(self._on_files_changed)
         self._file_queue.file_selected.connect(self._on_file_selected)
         self._result_editor.seek_requested.connect(self._audio.play_from)
         self._audio.position_changed.connect(self._result_editor.highlight_at)
@@ -103,6 +120,14 @@ class MainWindow(QMainWindow):
 
         self._update_start_btn()
         self._apply_saved_config()
+        # The queue is intentionally NOT restored between sessions — the app
+        # always starts with an empty queue. Drop any leftover saved state.
+        queue_state.clear_queue()
+
+        self._success_toast = SuccessToast(self)
+
+    def _on_files_changed(self):
+        self._update_retry_btn()
 
     # ------------------------------------------------------------- UI build
     def _build_left_panel(self) -> QWidget:
@@ -130,6 +155,11 @@ class MainWindow(QMainWindow):
         self._start_btn.setObjectName("startBtn")
         self._start_btn.clicked.connect(self._on_start)
         layout.addWidget(self._start_btn)
+
+        self._retry_btn = QPushButton("Повторить ошибки")
+        self._retry_btn.clicked.connect(self._on_retry_failed)
+        self._retry_btn.setVisible(False)
+        layout.addWidget(self._retry_btn)
 
         return left
 
@@ -261,11 +291,28 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._progress_card)
 
         self._result_editor = ResultEditor()
-        layout.addWidget(self._result_editor, stretch=1)
-
         self._audio = AudioPlayer()
+
         if self._audio.available:
-            layout.addWidget(self._audio)
+            # Draggable divider between the transcript and the video/player so
+            # the user can give more room to whichever they are focused on.
+            self._media_splitter = QSplitter(Qt.Orientation.Vertical)
+            self._media_splitter.setObjectName("mediaSplitter")
+            self._media_splitter.setHandleWidth(8)
+            self._media_splitter.setChildrenCollapsible(False)
+            self._media_splitter.addWidget(self._result_editor)
+            self._media_splitter.addWidget(self._audio)
+            self._media_splitter.setStretchFactor(0, 3)
+            self._media_splitter.setStretchFactor(1, 2)
+            self._media_splitter.setSizes([460, 300])
+            self._media_splitter.setStyleSheet(
+                "QSplitter::handle { background-color: #313244; border-radius: 3px; }"
+                "QSplitter::handle:hover { background-color: #585b70; }"
+            )
+            self._restore_splitter_state()
+            layout.addWidget(self._media_splitter, stretch=1)
+        else:
+            layout.addWidget(self._result_editor, stretch=1)
 
         layout.addWidget(self._build_export_bar())
 
@@ -387,9 +434,8 @@ class MainWindow(QMainWindow):
         files = self._file_queue.files
         if not files:
             return
-
-        config = self._build_config()
-        config.output_dir.mkdir(parents=True, exist_ok=True)
+        if not self._preflight_ok():
+            return
 
         self._current_results.clear()
         self._queue_warnings.clear()
@@ -400,11 +446,27 @@ class MainWindow(QMainWindow):
         self._audio.set_source(None)
         self._file_queue.set_all_pending()
         self._progress_card.reset()
+
+        self._start_pass(self._file_queue.pending_indices())
+
+    def _start_pass(self, indices: list[int]):
+        """Process the given file indices with the shared, persistent engine."""
+        indices = [i for i in indices if 0 <= i < len(self._file_queue.files)]
+        if not indices:
+            return
+
+        self._idle_timer.stop()
+        config = self._build_config()
+        config.output_dir.mkdir(parents=True, exist_ok=True)
+        self._file_queue.reset_to_pending(indices)
+        self._retry_btn.setVisible(False)
         self._progress_card.start_run()
         self._set_running(True)
 
+        engine = self._ensure_engine()
         self._worker = TranscribeWorker(self)
-        self._worker.setup(files, config)
+        self._worker.setup(self._file_queue.files, config,
+                           indices=indices, engine=engine)
         self._worker.log_message.connect(self._log_panel.append_log)
         self._worker.progress.connect(self._on_progress)
         self._worker.file_started.connect(self._on_file_started)
@@ -412,6 +474,113 @@ class MainWindow(QMainWindow):
         self._worker.file_error.connect(self._on_file_error)
         self._worker.queue_finished.connect(self._on_queue_finished)
         self._worker.start()
+
+    def _on_retry_failed(self):
+        failed = self._file_queue.failed_indices()
+        if not failed:
+            return
+        self._queue_errors.clear()
+        self._log_panel.append_log(
+            f"\nПовтор только упавших файлов: {len(failed)} шт."
+        )
+        self._start_pass(failed)
+
+    # ---------------------------------------------------------- pre-flight
+    def _preflight_ok(self) -> bool:
+        """Warn (and offer a safer config) if the run is likely to run OOM.
+
+        Returns True if the run should proceed. A quality-reducing downgrade is
+        applied only when the user explicitly confirms it here.
+        """
+        cfg = _load_config()
+        mem = get_memory_info()
+        logger.info("Оборудование: %s", format_memory_summary(mem))
+        rec = assess_config(cfg, mem)
+        if rec.fits:
+            return True
+
+        lines = ["Похоже, выбранных настроек не хватит для этого запуска:\n"]
+        lines += [f"  • {r}" for r in rec.reasons]
+
+        sugg = rec.suggestion or {}
+        change_text = self._describe_overrides(sugg)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Может не хватить памяти")
+        if change_text:
+            lines.append("\nРекомендуемые изменения (понизят нагрузку):")
+            lines.append(f"  → {change_text}")
+            apply_btn = box.addButton("Применить рекомендованное",
+                                      QMessageBox.ButtonRole.AcceptRole)
+        else:
+            apply_btn = None
+        run_btn = box.addButton("Запустить как есть",
+                                QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setText("\n".join(lines))
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is cancel_btn:
+            return False
+        if apply_btn is not None and clicked is apply_btn:
+            self._apply_overrides(sugg)
+            return True
+        # "Run as is" — respect the user's explicit choice.
+        logger.info("Пользователь запустил с настройками, превышающими бюджет "
+                    "памяти (~%.1f ГБ нужно, ~%.1f ГБ доступно)",
+                    rec.needed_gb, rec.budget_gb)
+        return True
+
+    def _describe_overrides(self, overrides: dict) -> str:
+        parts = []
+        if "model" in overrides:
+            parts.append(f"модель → {overrides['model']}")
+        if "compute_type" in overrides:
+            parts.append(_COMPUTE_RU.get(overrides["compute_type"],
+                                         overrides["compute_type"]))
+        if "batch_size" in overrides:
+            parts.append(f"батч → {overrides['batch_size']}")
+        if "device" in overrides:
+            parts.append(f"устройство → {overrides['device']}")
+        return ", ".join(parts)
+
+    def _apply_overrides(self, overrides: dict):
+        """Apply a confirmed config downgrade to the UI controls and config."""
+        self._loading = True
+        if "model" in overrides:
+            idx = self._model.findData(overrides["model"])
+            if idx >= 0:
+                self._model.setCurrentIndex(idx)
+        if "compute_type" in overrides:
+            idx = self._compute.findText(overrides["compute_type"])
+            if idx >= 0:
+                self._compute.setCurrentIndex(idx)
+        if "batch_size" in overrides:
+            self._batch.setValue(int(overrides["batch_size"]))
+        if "device" in overrides:
+            idx = self._device.findText(overrides["device"])
+            if idx >= 0:
+                self._device.setCurrentIndex(idx)
+        self._loading = False
+        self._persist_quick()
+        logger.info("Применены безопасные настройки: %s",
+                    self._describe_overrides(overrides))
+
+    # ---------------------------------------------------------- engine lifecycle
+    def _ensure_engine(self) -> TranscribeEngine:
+        if self._engine is None:
+            self._engine = TranscribeEngine()
+        return self._engine
+
+    def _unload_engine(self):
+        if self._engine is not None:
+            logger.info("Простой — выгружаю модели и освобождаю память")
+            try:
+                self._engine.unload()
+            except Exception as exc:
+                logger.debug("Ошибка при выгрузке движка: %s", exc)
+            self._engine = None
 
     def _on_stop(self):
         if self._worker:
@@ -485,17 +654,47 @@ class MainWindow(QMainWindow):
         self._queue_errors.append(f"«{name}»:\n{error}")
 
     def _on_queue_finished(self):
-        self._set_running(False)
         stopped = self._worker is not None and self._worker._stop_requested
-        ok = not stopped and not self._queue_errors
+
+        # Files added to the queue while this pass was running are still PENDING.
+        # Drain them in a follow-up pass so "add files during work" actually does
+        # something useful.
+        if not stopped:
+            remaining = self._file_queue.pending_indices()
+            if remaining:
+                self._log_panel.append_log(
+                    f"\nВ очереди появились новые файлы ({len(remaining)}) — "
+                    "продолжаю обработку."
+                )
+                self._start_pass(remaining)
+                return
+
+        self._set_running(False)
+
+        statuses = self._file_queue.statuses
+        total = len(statuses)
+        done = sum(1 for s in statuses if s == FileStatus.DONE)
+        errors = sum(1 for s in statuses if s == FileStatus.ERROR)
+        ok = not stopped and errors == 0
         self._progress_card.finish(ok=ok)
+
+        summary = f"Итог: {done} из {total} готово"
+        if errors:
+            summary += f", ошибок: {errors}"
+        if stopped:
+            summary += " (остановлено)"
+        self._log_panel.append_log("\n" + summary)
+        self._toast(summary)
+        logger.info(summary)
 
         if self._queue_errors:
             unique = list(dict.fromkeys(self._queue_errors))
             QMessageBox.critical(
                 self, "Не удалось обработать",
                 "\n\n".join(unique)
-                + "\n\nПодробности — в «Журнале» внизу окна.",
+                + "\n\nПодробности — в «Журнале» внизу окна.\n"
+                "Можно повторить только упавшие файлы кнопкой "
+                "«Повторить ошибки».",
             )
             self._queue_errors.clear()
 
@@ -503,6 +702,10 @@ class MainWindow(QMainWindow):
             unique = list(dict.fromkeys(self._queue_warnings))
             QMessageBox.warning(self, "Предупреждение", "\n".join(unique))
             self._queue_warnings.clear()
+
+        self._update_retry_btn()
+        # Release the cached models after a period of inactivity.
+        self._idle_timer.start(_IDLE_UNLOAD_MS)
 
     # ---------------------------------------------------------------- export
     def _selected_formats(self) -> list[str]:
@@ -530,7 +733,12 @@ class MainWindow(QMainWindow):
             for fmt in formats:
                 ext = "docx" if fmt == "docx" else fmt
                 _EXPORT_FUNCS[fmt](result, output_dir / f"{stem}.{ext}")
-            self._toast(f"Сохранено в {output_dir} ({', '.join(f.upper() for f in formats)})")
+            self._success_toast.show_message(
+                "Экспортировано",
+                f"{', '.join(f.upper() for f in formats)}\n→ {output_dir}",
+            )
+            self._export_status.setText(f"Сохранено в {output_dir}")
+            QTimer.singleShot(4000, lambda: self._export_status.setText(""))
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка экспорта", str(exc))
 
@@ -553,6 +761,7 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------------------- run state
     def _set_running(self, running: bool):
         self._start_btn.setEnabled(not running)
+        self._retry_btn.setEnabled(not running)
         self._file_queue.set_enabled(not running)
         for w in (self._model, self._lang, self._device, self._compute,
                   self._batch, self._diarize_check):
@@ -560,11 +769,18 @@ class MainWindow(QMainWindow):
         if running:
             self._auto_speakers.setEnabled(False)
             self._q_speakers.setEnabled(False)
+            self._retry_btn.setVisible(False)
         else:
             self._update_speaker_enabled()
 
     def _update_start_btn(self):
-        self._start_btn.setEnabled(len(self._file_queue.files) > 0)
+        running = self._worker is not None and self._worker.isRunning()
+        self._start_btn.setEnabled(len(self._file_queue.files) > 0 and not running)
+
+    def _update_retry_btn(self):
+        running = self._worker is not None and self._worker.isRunning()
+        has_failures = bool(self._file_queue.failed_indices())
+        self._retry_btn.setVisible(has_failures and not running)
 
     def closeEvent(self, event):
         if self._worker and self._worker.isRunning():
@@ -581,5 +797,34 @@ class MainWindow(QMainWindow):
             if not self._worker.wait(10000):
                 self._worker.terminate()
                 self._worker.wait(2000)
+        # Free all models/memory on close (queue is not persisted).
+        self._idle_timer.stop()
+        self._save_splitter_state()
         self._audio.stop()
+        self._unload_engine()
         event.accept()
+
+    def _restore_splitter_state(self):
+        """Re-apply the transcript/video divider position from last session."""
+        state = _load_config().get("media_splitter_state")
+        if not state:
+            return
+        try:
+            self._media_splitter.restoreState(
+                QByteArray.fromBase64(state.encode("ascii"))
+            )
+        except Exception as exc:
+            logger.debug("Не удалось восстановить размеры панелей: %s", exc)
+
+    def _save_splitter_state(self):
+        if not hasattr(self, "_media_splitter"):
+            return
+        try:
+            state = bytes(
+                self._media_splitter.saveState().toBase64()
+            ).decode("ascii")
+            cfg = _load_config()
+            cfg["media_splitter_state"] = state
+            _save_config(cfg)
+        except Exception as exc:
+            logger.debug("Не удалось сохранить размеры панелей: %s", exc)

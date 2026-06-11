@@ -272,7 +272,15 @@ class SettingsDialog(QDialog):
         return data
 
     def save_config(self):
-        data = self.get_config()
+        # Merge into the existing file so unrelated keys (e.g. saved UI state
+        # like the transcript/video splitter position) are not wiped out.
+        data = {}
+        if CONFIG_PATH.exists():
+            try:
+                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                data = {}
+        data.update(self.get_config())
         try:
             CONFIG_PATH.write_text(
                 json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"

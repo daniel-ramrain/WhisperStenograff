@@ -7,6 +7,7 @@ ETA live in ui/progress_card.py instead.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QVBoxLayout, QWidget, QPlainTextEdit
@@ -20,7 +21,9 @@ class QtLogHandler(logging.Handler):
     def __init__(self, bridge: LogSignalBridge):
         super().__init__()
         self._bridge = bridge
-        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+        # No timestamp here: LogPanel.append_log adds a unified date+time prefix
+        # to every line, including direct (non-logging) worker messages.
+        self.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
 
     def emit(self, record: logging.LogRecord):
         try:
@@ -52,7 +55,14 @@ class LogPanel(QWidget):
         return QtLogHandler(self._bridge)
 
     def append_log(self, text: str):
-        self._log_view.appendPlainText(text)
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for line in text.split("\n"):
+            stripped = line.strip()
+            # Keep blank spacers and decorative separator lines clean.
+            if not stripped or set(stripped) <= {"="}:
+                self._log_view.appendPlainText(line)
+            else:
+                self._log_view.appendPlainText(f"[{ts}] {line}")
         sb = self._log_view.verticalScrollBar()
         sb.setValue(sb.maximum())
 

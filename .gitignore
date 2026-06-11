@@ -48,4 +48,8 @@ Desktop.ini
 *.bak
 lz4.txt
 
+# Internal docs (kept local, not published to git)
 docs/
+CLAUDE.md
+docs/
+CLAUDE.MD
