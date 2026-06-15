@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Signal, Qt, QUrl
+import logging
+import shutil
+
+from PySide6.QtCore import Signal, Qt, QProcess
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QWidget, QPushButton,
@@ -13,11 +16,7 @@ from PySide6.QtWidgets import (
 
 from transcribe import SUPPORTED_EXTENSIONS
 
-try:
-    from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
-    _PROBE_AVAILABLE = True
-except Exception:  # pragma: no cover
-    _PROBE_AVAILABLE = False
+logger = logging.getLogger(__name__)
 
 
 class FileStatus:
@@ -210,46 +209,61 @@ class FileQueuePanel(QWidget):
         self._init_probe()
 
     # ----------------------------------------------------------- duration probe
+    # Durations are probed with ffprobe (a subprocess), NOT QMediaPlayer. The Qt
+    # multimedia ffmpeg plugin (ffmpegmediaplugin.dll) was crashing the whole app
+    # with an access violation when loading some files on add; ffprobe is a plain
+    # external process and cannot take the GUI down with it.
     def _init_probe(self):
-        self._probe_queue: list[int] = []
-        self._probe_busy = False
-        if _PROBE_AVAILABLE:
-            self._probe = QMediaPlayer(self)
-            self._probe_out = QAudioOutput(self)
-            self._probe_out.setMuted(True)
-            self._probe.setAudioOutput(self._probe_out)
-            self._probe.durationChanged.connect(self._on_probe_duration)
-        else:
-            self._probe = None
+        self._procs: set[QProcess] = set()
+        self._ffprobe = self._find_ffprobe()
+
+    @staticmethod
+    def _find_ffprobe() -> str | None:
+        exe = shutil.which("ffprobe")
+        if exe:
+            return exe
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            candidate = Path(ffmpeg).with_name("ffprobe.exe")
+            if candidate.exists():
+                return str(candidate)
+        return None
 
     def _enqueue_probe(self, index: int):
-        if self._probe is None:
+        if not self._ffprobe or not (0 <= index < len(self._files)):
             return
-        self._probe_queue.append(index)
-        self._pump_probe()
+        path = self._files[index]
+        proc = QProcess(self)
+        proc.setProgram(self._ffprobe)
+        proc.setArguments([
+            "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+        ])
+        proc.finished.connect(
+            lambda _code, _status, p=proc, fp=path: self._on_probe_done(p, fp)
+        )
+        self._procs.add(proc)
+        proc.start()
 
-    def _pump_probe(self):
-        if self._probe is None or self._probe_busy or not self._probe_queue:
+    def _on_probe_done(self, proc: QProcess, path: Path):
+        out = bytes(proc.readAllStandardOutput()).decode("utf-8", "ignore").strip()
+        try:
+            seconds = float(out) if out else 0.0
+        except ValueError:
+            seconds = 0.0
+        if seconds <= 0:
+            err = bytes(proc.readAllStandardError()).decode("utf-8", "ignore").strip()
+            logger.warning("ffprobe не дал длительность для %s: %s",
+                           path.name, err or "(пустой вывод)")
+        self._procs.discard(proc)
+        proc.deleteLater()
+        if seconds <= 0:
             return
-        self._probe_busy = True
-        self._probe_idx = self._probe_queue.pop(0)
-        if 0 <= self._probe_idx < len(self._files):
-            self._probe.setSource(QUrl.fromLocalFile(str(self._files[self._probe_idx])))
-        else:
-            self._probe_busy = False
-            self._pump_probe()
-
-    def _on_probe_duration(self, ms: int):
-        if not self._probe_busy:
-            return
-        if ms <= 0:
-            return  # wait for the real value
-        idx = self._probe_idx
-        if 0 <= idx < len(self._rows):
-            self._rows[idx].set_duration(ms / 1000.0)
-        self._probe.stop()
-        self._probe_busy = False
-        self._pump_probe()
+        # Match by path: the row index may have shifted if files were removed.
+        for i, f in enumerate(self._files):
+            if f == path:
+                self._rows[i].set_duration(seconds)
+                break
 
     # ----------------------------------------------------------------- helpers
     def _on_row_changed(self, row: int):
@@ -360,6 +374,12 @@ class FileQueuePanel(QWidget):
         for p in paths:
             if p.resolve() in existing:
                 continue
+            try:
+                size_mb = p.stat().st_size / 1e6
+            except OSError:
+                size_mb = -1
+            logger.info("Очередь: добавлен файл %s (%.1f МБ, %s)",
+                        p.name, size_mb, p.suffix.lower())
             self._files.append(p)
             self._statuses.append(FileStatus.PENDING)
             index = len(self._files) - 1

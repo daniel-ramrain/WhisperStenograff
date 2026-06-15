@@ -89,8 +89,8 @@ class TranscribeWorker(QThread):
                     friendly = describe_error(exc)
                     # Persist the full traceback to the file log so the failure
                     # can be diagnosed later (the UI panel is not saved to disk).
-                    logger.error("Не удалось обработать %s: %s\n%s",
-                                 file_path.name, exc, tb)
+                    logger.error("Не удалось обработать %s | %s: %r\n%s",
+                                 file_path.name, type(exc).__name__, exc, tb)
                     self.file_error.emit(idx, friendly)
                     self.log_message.emit(f"  ОШИБКА: {friendly}")
                     self.log_message.emit(tb)

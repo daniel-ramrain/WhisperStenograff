@@ -8,9 +8,16 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Qt's bundled ffmpeg media plugin (ffmpegmediaplugin.dll, Qt 6.11) crashes the
+# whole app with an access violation (0xc0000005) when loading some files on
+# Windows. Force the native Windows (Media Foundation) backend, which is stable
+# for preview playback. Must be set before QtMultimedia loads its plugin.
+if sys.platform == "win32":
+    os.environ.setdefault("QT_MEDIA_BACKEND", "windows")
+
 import paths  # noqa: F401  # redirect model caches into the project folder
 
-from ui.app_logging import setup_logging
+from ui.app_logging import setup_logging, install_qt_message_handler
 
 LOG_FILE = setup_logging()
 logger = logging.getLogger(__name__)
@@ -45,20 +52,19 @@ def _set_windows_app_id():
 
 
 def _log_hardware_and_recommendation():
-    """Log detected hardware and a soft hint if the saved config looks risky."""
+    """Log a full environment snapshot + a soft hint if the config looks risky."""
+    try:
+        from ui.diagnostics import collect_environment_text
+        logger.info("Окружение:\n%s", collect_environment_text())
+    except Exception as exc:
+        logger.debug("Не удалось собрать окружение: %s", exc)
+
     try:
         import json
         from ui.hardware import get_memory_info, assess_config, format_memory_summary
 
         mem = get_memory_info()
-        logger.info("Оборудование: %s", format_memory_summary(mem))
-        try:
-            import torch
-            logger.info("Версии: torch=%s, CUDA=%s", torch.__version__,
-                        getattr(torch.version, "cuda", "n/d"))
-        except Exception:
-            pass
-
+        logger.info("Память: %s", format_memory_summary(mem))
         if CONFIG_PATH.exists():
             cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             rec = assess_config(cfg, mem)
@@ -114,6 +120,7 @@ def main():
     _set_windows_app_id()
 
     app = QApplication(sys.argv)
+    install_qt_message_handler()
     app.setApplicationName("WhisperStenograff")
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_THEME)

@@ -10,12 +10,15 @@ Gracefully degrades to a disabled no-op widget if QtMultimedia is unavailable.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from PySide6.QtCore import Signal, Qt, QUrl
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QSlider, QLabel
 
 from transcribe import is_video_file
+
+logger = logging.getLogger(__name__)
 
 try:
     from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -96,6 +99,7 @@ class AudioPlayer(QWidget):
             self._player.positionChanged.connect(self._on_position)
             self._player.durationChanged.connect(self._on_duration)
             self._player.playbackStateChanged.connect(self._on_state)
+            self._player.errorOccurred.connect(self._on_error)
         else:
             self._player = None
             self.setEnabled(False)
@@ -116,8 +120,15 @@ class AudioPlayer(QWidget):
             self._dur_label.setText("00:00")
             self._video.setVisible(False)
             return
-        self._video.setVisible(is_video_file(path))
+        is_video = is_video_file(path)
+        # Breadcrumb: if the media plugin crashes natively here, this is the last
+        # line in the log and points straight at the culprit file.
+        logger.info("Плеер: загружаю превью %s (видео=%s)", path.name, is_video)
+        self._video.setVisible(is_video)
         self._player.setSource(QUrl.fromLocalFile(str(path)))
+
+    def _on_error(self, error, error_string: str = ""):
+        logger.error("Ошибка плеера (QMediaPlayer): %s — %s", error, error_string)
 
     def play_from(self, seconds: float):
         if not AUDIO_AVAILABLE:

@@ -27,6 +27,7 @@ output/
 pip-cache/
 logs/
 models-cache/
+ffmpeg/
 *.lnk
 
 # IDE

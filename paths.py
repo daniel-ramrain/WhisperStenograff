@@ -40,6 +40,21 @@ def setup_cache_dirs() -> Path:
     return MODELS_CACHE
 
 
+def add_local_ffmpeg_to_path() -> None:
+    """Make a project-bundled ffmpeg/ffprobe discoverable via PATH.
+
+    The launcher downloads a static ffmpeg build into ROOT/ffmpeg/bin when the
+    system has none. Prepending it to PATH lets both whisperX (which calls the
+    `ffmpeg` executable) and the duration probe (`ffprobe`) find it regardless
+    of how the app was started (via launcher or directly).
+    """
+    ffmpeg_bin = ROOT / "ffmpeg" / "bin"
+    if (ffmpeg_bin / "ffmpeg.exe").exists():
+        current = os.environ.get("PATH", "")
+        if str(ffmpeg_bin) not in current.split(os.pathsep):
+            os.environ["PATH"] = str(ffmpeg_bin) + os.pathsep + current
+
+
 def silence_false_warnings() -> None:
     """Hide warnings that are noise for this app's pipeline.
 
@@ -53,4 +68,5 @@ def silence_false_warnings() -> None:
 
 
 setup_cache_dirs()
+add_local_ffmpeg_to_path()
 silence_false_warnings()

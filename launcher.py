@@ -61,6 +61,15 @@ PYTORCH_PKGS = ["torch==2.8.0", "torchaudio==2.8.0", "torchvision==0.23.0"]
 MAIN_PKGS = ["whisperx", "PySide6", "python-docx"]
 EXTRA_PKGS = ["hf_xet"]
 
+# ffmpeg/ffprobe are required by whisperX (audio decoding) and the duration
+# probe. If the user has none on PATH we download a static LGPL build into the
+# project so the app works out of the box (no manual ffmpeg install needed).
+# BtbN's "latest" is a rolling, stable release tag; the build is self-contained
+# (static — just ffmpeg.exe / ffprobe.exe, no extra DLLs).
+FFMPEG_DIR = ROOT / "ffmpeg" / "bin"
+FFMPEG_URL = ("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
+              "ffmpeg-master-latest-win64-lgpl.zip")
+
 # Network resilience for pip: default --timeout=15s kills 3 GB downloads on any
 # stall. We force a generous read timeout and let pip resume partial downloads
 # (--resume-retries needs pip >= 24.0, which we ensure by upgrading pip first).
@@ -194,18 +203,73 @@ def check_disk_space() -> bool:
     return True
 
 
-def check_ffmpeg() -> bool:
-    """ffmpeg is required by whisperX to decode audio/video. Warn if missing."""
-    if shutil.which("ffmpeg"):
-        log("ffmpeg найден.")
+def ensure_ffmpeg() -> bool:
+    """Make sure ffmpeg/ffprobe are available, downloading them if needed.
+
+    whisperX decodes audio via the `ffmpeg` executable and the GUI reads
+    durations via `ffprobe`. If neither is on PATH nor already in the project,
+    fetch a static LGPL build into ROOT/ffmpeg/bin so the app works without any
+    manual setup. Falls back to a clear warning if the download fails.
+    """
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        log("ffmpeg/ffprobe найдены в PATH.")
         return True
+
+    local_ffmpeg = FFMPEG_DIR / "ffmpeg.exe"
+    local_ffprobe = FFMPEG_DIR / "ffprobe.exe"
+    if local_ffmpeg.exists() and local_ffprobe.exists():
+        log(f"ffmpeg найден в папке проекта: {FFMPEG_DIR}")
+        return True
+
     log("")
-    log("ВНИМАНИЕ: ffmpeg не найден в PATH.")
-    log("Без него загрузка аудио/видео работать не будет.")
-    log("Скачайте ffmpeg (https://ffmpeg.org/download.html) и добавьте в PATH,")
-    log("затем перезапустите приложение.")
-    log("")
+    log("ffmpeg не найден — скачиваю автоматически (~80 МБ, разово)...")
+    try:
+        _download_ffmpeg()
+    except Exception as exc:
+        log(f"Не удалось скачать ffmpeg автоматически: {exc}")
+        log("Установите ffmpeg вручную (https://ffmpeg.org/download.html) "
+            "и добавьте в PATH, затем перезапустите.")
+        return False
+
+    if local_ffmpeg.exists():
+        log(f"ffmpeg установлен в {FFMPEG_DIR}")
+        return True
+    log("ВНИМАНИЕ: не удалось подготовить ffmpeg.")
     return False
+
+
+def _download_ffmpeg() -> None:
+    """Download and extract ffmpeg.exe + ffprobe.exe into FFMPEG_DIR."""
+    import urllib.request
+    import zipfile
+
+    TMP_DIR.mkdir(exist_ok=True)
+    zip_path = TMP_DIR / "ffmpeg-download.zip"
+    log(f"  Источник: {FFMPEG_URL}")
+    urllib.request.urlretrieve(FFMPEG_URL, zip_path)
+
+    FFMPEG_DIR.mkdir(parents=True, exist_ok=True)
+    extracted = set()
+    with zipfile.ZipFile(zip_path) as archive:
+        for name in archive.namelist():
+            if name.endswith("/"):
+                continue
+            parts = name.replace("\\", "/").split("/")
+            # Pull everything that lives in a 'bin' folder (exes + any DLLs for
+            # shared builds), flattened into FFMPEG_DIR.
+            if "bin" in parts[:-1]:
+                base = parts[-1]
+                with archive.open(name) as src, open(FFMPEG_DIR / base, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                extracted.add(base)
+    try:
+        zip_path.unlink()
+    except OSError:
+        pass
+
+    missing = {"ffmpeg.exe", "ffprobe.exe"} - extracted
+    if missing:
+        raise RuntimeError(f"в архиве не найдены: {', '.join(sorted(missing))}")
 
 
 def find_system_python() -> str | None:
@@ -642,7 +706,7 @@ def main():
         log(f"ОШИБКА: не найден файл приложения {APP_ENTRY}")
         pause_and_exit(1)
 
-    check_ffmpeg()
+    ensure_ffmpeg()
 
     create_shortcuts()
 

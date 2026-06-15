@@ -12,7 +12,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
     QPushButton, QMessageBox, QLabel, QSpinBox, QCheckBox, QComboBox, QFrame,
-    QScrollArea, QSplitter,
+    QScrollArea, QSplitter, QFileDialog,
 )
 
 from transcribe import TranscribeConfig, TranscribeResult, TranscribeEngine, overall_progress
@@ -30,6 +30,7 @@ from ui.exporters import (
     export_all, export_txt, export_srt, export_docx, export_json,
 )
 from ui import queue_state
+from ui import diagnostics
 from ui.hardware import get_memory_info, assess_config, format_memory_summary
 from ui.toast import SuccessToast
 
@@ -344,6 +345,12 @@ class MainWindow(QMainWindow):
         self._copy_btn.clicked.connect(self._on_copy)
         layout.addWidget(self._copy_btn)
 
+        self._diag_btn = QPushButton("Диагностика")
+        self._diag_btn.setToolTip("Собрать логи и сведения о системе в zip "
+                                  "для отчёта о проблеме")
+        self._diag_btn.clicked.connect(self._on_collect_diagnostics)
+        layout.addWidget(self._diag_btn)
+
         self._open_dir_btn = QPushButton("Открыть папку")
         self._open_dir_btn.clicked.connect(self._on_open_output_dir)
         layout.addWidget(self._open_dir_btn)
@@ -434,7 +441,9 @@ class MainWindow(QMainWindow):
         files = self._file_queue.files
         if not files:
             return
+        logger.info("Пользователь нажал «Запустить»: файлов в очереди=%d", len(files))
         if not self._preflight_ok():
+            logger.info("Запуск отменён на pre-flight проверке памяти")
             return
 
         self._current_results.clear()
@@ -728,6 +737,8 @@ class MainWindow(QMainWindow):
         cfg = _load_config()
         output_dir = Path(cfg.get("output_dir", str(DEFAULTS["output_dir"])))
         output_dir.mkdir(parents=True, exist_ok=True)
+        logger.info("Экспорт «%s»: форматы=%s -> %s", stem,
+                    ", ".join(formats), output_dir)
 
         try:
             for fmt in formats:
@@ -753,6 +764,26 @@ class MainWindow(QMainWindow):
         output_dir = Path(cfg.get("output_dir", str(DEFAULTS["output_dir"])))
         output_dir.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(output_dir)))
+
+    def _on_collect_diagnostics(self):
+        logger.info("Сбор диагностики по запросу пользователя")
+        cfg = _load_config()
+        out_dir = Path(cfg.get("output_dir", str(DEFAULTS["output_dir"])))
+        default_path = str(out_dir / diagnostics.default_zip_name())
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить диагностику", default_path, "Zip (*.zip)"
+        )
+        if not path:
+            return
+        try:
+            dest = diagnostics.build_diagnostics_zip(Path(path))
+            self._success_toast.show_message("Диагностика собрана", f"→ {dest}")
+            logger.info("Диагностика сохранена: %s", dest)
+        except Exception as exc:
+            logger.error("Не удалось собрать диагностику: %s", exc, exc_info=True)
+            QMessageBox.critical(
+                self, "Ошибка", f"Не удалось собрать диагностику:\n{exc}"
+            )
 
     def _toast(self, text: str):
         self._export_status.setText(text)
