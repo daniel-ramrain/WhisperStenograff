@@ -2,41 +2,72 @@
 
 from __future__ import annotations
 
+import logging
+import math
+import shutil
+import stat
+from collections import deque
+from collections.abc import Callable
+from html import escape
 from pathlib import Path
 
-import logging
-import shutil
-
-from PySide6.QtCore import Signal, Qt, QProcess
+from PySide6.QtCore import (
+    QEasingCurve, QModelIndex, QProcess, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal,
+)
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
-    QVBoxLayout, QHBoxLayout, QWidget, QPushButton,
-    QListWidget, QListWidgetItem, QFileDialog, QLabel, QProgressBar,
+    QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QCheckBox,
+    QGraphicsOpacityEffect, QListWidget, QListWidgetItem, QFileDialog, QLabel, QProgressBar,
 )
 
 from transcribe import SUPPORTED_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
+_PROBE_TIMEOUT_MS = 30_000
+_ProbeStamp = tuple[int, int, int, int, int]
+
+
+def _probe_stamp(path: Path) -> _ProbeStamp | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
 
 class FileStatus:
     PENDING = "В очереди"
     PROCESSING = "Обработка..."
     DONE = "Готово"
+    TEXT_READY = "Текст готов"
+    NO_SPEECH = "Речь не обнаружена"
     ERROR = "Ошибка"
+    DEFERRED = "Отложен"
+    UNSAVED = "Очередь не сохранена"
 
 
 _STATUS_ICONS = {
     FileStatus.PENDING: "•",
     FileStatus.PROCESSING: "▶",
     FileStatus.DONE: "✓",
+    FileStatus.TEXT_READY: "✓",
+    FileStatus.NO_SPEECH: "—",
     FileStatus.ERROR: "✗",
+    FileStatus.DEFERRED: "Ⅱ",
+    FileStatus.UNSAVED: "!",
 }
 _STATUS_COLORS = {
     FileStatus.PENDING: "#6c7086",
     FileStatus.PROCESSING: "#89b4fa",
     FileStatus.DONE: "#a6e3a1",
+    FileStatus.TEXT_READY: "#a6e3a1",
+    FileStatus.NO_SPEECH: "#f9e2af",
     FileStatus.ERROR: "#f38ba8",
+    FileStatus.DEFERRED: "#f9e2af",
+    FileStatus.UNSAVED: "#f9e2af",
 }
 
 
@@ -93,6 +124,12 @@ class _FileRow(QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(8)
+        self.retry_check = QCheckBox()
+        self.retry_check.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.retry_check.setToolTip("Отметить для повторного запуска")
+        self.retry_check.setAccessibleName(f"Отметить для повторного запуска: {name}")
+        top.addWidget(self.retry_check)
+
         self._icon = QLabel(_STATUS_ICONS[FileStatus.PENDING])
         self._icon.setFixedWidth(16)
         self._icon.setStyleSheet(f"color: {_STATUS_COLORS[FileStatus.PENDING]};")
@@ -105,7 +142,7 @@ class _FileRow(QWidget):
 
         meta = QHBoxLayout()
         meta.setSpacing(8)
-        meta.setContentsMargins(24, 0, 0, 0)
+        meta.setContentsMargins(self.retry_check.sizeHint().width() + 32, 0, 0, 0)
         self._status = QLabel(FileStatus.PENDING)
         self._status.setStyleSheet(
             f"color: {_STATUS_COLORS[FileStatus.PENDING]}; font-size: 11px;"
@@ -125,12 +162,19 @@ class _FileRow(QWidget):
         self._bar.setVisible(False)
         layout.addWidget(self._bar)
 
-    def set_status(self, status: str):
+    def set_status(self, status: str, reason: str = ""):
         color = _STATUS_COLORS.get(status, "#6c7086")
         self._icon.setText(_STATUS_ICONS.get(status, "•"))
         self._icon.setStyleSheet(f"color: {color};")
         self._status.setText(status)
         self._status.setStyleSheet(f"color: {color}; font-size: 11px;")
+        detail = f"{status}\n{reason}" if reason else status
+        tooltip = "<qt>" + escape(detail).replace("\n", "<br>") + "</qt>"
+        self.setToolTip(tooltip)
+        self._icon.setToolTip(tooltip)
+        self._status.setToolTip(tooltip)
+        self.setAccessibleDescription(detail)
+        self._status.setAccessibleDescription(reason)
         if status == FileStatus.PROCESSING:
             self._bar.setVisible(True)
         else:
@@ -143,13 +187,15 @@ class _FileRow(QWidget):
         self._bar.setValue(int(max(0.0, min(1.0, frac)) * 100))
 
     def set_duration(self, seconds: float):
-        if seconds > 0:
-            self._dur.setText(_fmt_dur(seconds))
+        self._dur.setText(_fmt_dur(seconds) if seconds > 0 else "")
 
 
 class FileQueuePanel(QWidget):
     files_changed = Signal()
     file_selected = Signal(int)
+    selection_changed = Signal()
+    checked_changed = Signal()
+    priority_requested = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -157,15 +203,21 @@ class FileQueuePanel(QWidget):
         self._files: list[Path] = []
         self._statuses: list[str] = []
         self._rows: list[_FileRow] = []
+        self._selected_path: Path | None = None
+        self._priority_candidates: set[Path] = set()
+        self.confirm_removal: Callable[[list[Path]], bool] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 2, 0, 0)
         layout.setSpacing(8)
 
-        header = QLabel("Файлы")
-        header.setObjectName("heading")
-        header.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
-        layout.addWidget(header)
+        self._header = QLabel("Файлы")
+        self._header.setObjectName("heading")
+        self._header.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        layout.addWidget(self._header)
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.timeout.connect(lambda: self._header.setText("Файлы"))
 
         self._drop_hint = QLabel(
             '<div style="text-align: center; padding: 24px; color: #6c7086;">'
@@ -185,15 +237,44 @@ class FileQueuePanel(QWidget):
 
         self._list = QListWidget()
         self._list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self._list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self._list.setVisible(False)
-        self._list.currentRowChanged.connect(self._on_row_changed)
+        self._list.currentRowChanged.connect(self._on_selection_changed)
+        self._list.itemSelectionChanged.connect(self._on_selection_changed)
         layout.addWidget(self._list, stretch=1)
+
+        # One fading overlay covers the appended rows, including a large batch.
+        self._reveal = QWidget(self._list.viewport())
+        self._reveal.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._reveal.setStyleSheet("background-color: #181825;")
+        self._opacity = QGraphicsOpacityEffect(self._reveal)
+        self._reveal.setGraphicsEffect(self._opacity)
+        self._reveal.hide()
+        self._append_animation = QVariantAnimation(self)
+        self._append_animation.setDuration(180)
+        self._append_animation.setStartValue(0.0)
+        self._append_animation.setEndValue(1.0)
+        self._append_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._append_animation.valueChanged.connect(self._animate_append)
+        self._append_animation.finished.connect(self._reveal.hide)
+        self._follow_end = False
+        self._first_new_row = 0
+        self._scroll_start = 0
+        scrollbar = self._list.verticalScrollBar()
+        scrollbar.actionTriggered.connect(self._stop_following)
+        scrollbar.sliderPressed.connect(self._stop_following)
 
         # Primary action gets its own full-width row so its label is never
         # clipped; secondary actions share the row below.
         self._add_btn = QPushButton("Добавить файлы")
         self._add_btn.clicked.connect(self._on_add_files)
         layout.addWidget(self._add_btn)
+
+        self._priority_btn = QPushButton("Обработать следующим")
+        self._priority_btn.setToolTip("Переместить выбранный файл в начало ожидающих")
+        self._priority_btn.hide()
+        self._priority_btn.clicked.connect(self._request_priority)
+        layout.addWidget(self._priority_btn)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
@@ -215,6 +296,10 @@ class FileQueuePanel(QWidget):
     # external process and cannot take the GUI down with it.
     def _init_probe(self):
         self._procs: set[QProcess] = set()
+        self._probe_queue: deque[Path] = deque()
+        # A None stamp marks a queued path. A zero duration with a stamp means
+        # the probe is running or could not read that version of the file.
+        self._durations: dict[Path, tuple[_ProbeStamp | None, float]] = {}
         self._ffprobe = self._find_ffprobe()
 
     @staticmethod
@@ -233,6 +318,26 @@ class FileQueuePanel(QWidget):
         if not self._ffprobe or not (0 <= index < len(self._files)):
             return
         path = self._files[index]
+        if self._durations.get(path) == (None, 0.0):
+            return
+        self._durations[path] = (None, 0.0)
+        self._probe_queue.append(path)
+        self._start_next_probe()
+
+    def _start_next_probe(self):
+        if self._procs:
+            return
+        while self._probe_queue:
+            path = self._probe_queue.popleft()
+            if self._durations.get(path) != (None, 0.0):
+                continue
+            stamp = _probe_stamp(path)
+            if stamp is not None:
+                self._durations[path] = (stamp, 0.0)
+                break
+            self._durations.pop(path)
+        else:
+            return
         proc = QProcess(self)
         proc.setProgram(self._ffprobe)
         proc.setArguments([
@@ -240,35 +345,133 @@ class FileQueuePanel(QWidget):
             "-of", "default=noprint_wrappers=1:nokey=1", str(path),
         ])
         proc.finished.connect(
-            lambda _code, _status, p=proc, fp=path: self._on_probe_done(p, fp)
+            lambda code, status: self._on_probe_done(
+                proc, path, stamp, code == 0 and status == QProcess.ExitStatus.NormalExit,
+            )
+        )
+        proc.errorOccurred.connect(
+            lambda error: self._on_probe_done(proc, path, stamp, False)
+            if error == QProcess.ProcessError.FailedToStart else None
         )
         self._procs.add(proc)
+        QTimer.singleShot(_PROBE_TIMEOUT_MS, proc, proc.kill)
         proc.start()
 
-    def _on_probe_done(self, proc: QProcess, path: Path):
+    def _on_probe_done(self, proc: QProcess, path: Path, stamp: _ProbeStamp, success: bool):
+        if proc not in self._procs:
+            return
         out = bytes(proc.readAllStandardOutput()).decode("utf-8", "ignore").strip()
         try:
             seconds = float(out) if out else 0.0
         except ValueError:
             seconds = 0.0
-        if seconds <= 0:
+        if not success or not math.isfinite(seconds) or seconds <= 0:
+            seconds = 0.0
             err = bytes(proc.readAllStandardError()).decode("utf-8", "ignore").strip()
             logger.warning("ffprobe не дал длительность для %s: %s",
-                           path.name, err or "(пустой вывод)")
+                           path.name, err or "(нет корректного результата)")
+        if path in self._files:
+            index = self._files.index(path)
+            current_stamp = _probe_stamp(path)
+            if current_stamp == stamp:
+                self._durations[path] = (stamp, seconds)
+                self._rows[index].set_duration(seconds)
+            elif current_stamp is not None:
+                self._enqueue_probe(index)
         self._procs.discard(proc)
         proc.deleteLater()
-        if seconds <= 0:
-            return
-        # Match by path: the row index may have shifted if files were removed.
-        for i, f in enumerate(self._files):
-            if f == path:
-                self._rows[i].set_duration(seconds)
-                break
+        self._start_next_probe()
+
+    def duration_stats(self, indices: list[int]) -> tuple[float, int]:
+        """Return the largest known duration and the number of unknown queue entries."""
+        longest = 0.0
+        unknown = 0
+        for index in indices:
+            if not 0 <= index < len(self._files):
+                unknown += 1
+                continue
+            path = self._files[index]
+            cached = self._durations.get(path)
+            if cached is not None and cached[0] is None:
+                unknown += 1
+                continue
+            stamp = _probe_stamp(path)
+            if cached is None or stamp != cached[0]:
+                if cached is not None:
+                    self._durations.pop(path)
+                    self._rows[index].set_duration(0)
+                if stamp is not None:
+                    self._enqueue_probe(index)
+                unknown += 1
+            elif cached[1] <= 0:
+                unknown += 1
+            else:
+                longest = max(longest, cached[1])
+        return longest, unknown
 
     # ----------------------------------------------------------------- helpers
-    def _on_row_changed(self, row: int):
-        if 0 <= row < len(self._files):
-            self.file_selected.emit(row)
+    def _on_selection_changed(self):
+        # Qt can assign a current row on focus alone, before the user selects it.
+        item = self._list.currentItem()
+        if item is not None and item.isSelected():
+            index = self._list.row(item)
+            path = self._files[index]
+            if self._selected_path != path:
+                self._selected_path = path
+                self.file_selected.emit(index)
+        self._update_priority_button()
+        self.selection_changed.emit()
+
+    def set_priority_candidates(self, paths: list[Path]):
+        """Receive the scheduler's waiting paths, in their current processing order."""
+        self._priority_candidates = set(paths[1:])  # The first file is already next.
+        self._update_priority_button()
+
+    def _priority_target(self) -> Path | None:
+        if not self._priority_candidates:
+            return None
+        selected = self._list.selectedItems()
+        if len(selected) == 1:
+            index = self._list.row(selected[0])
+            path = self._files[index]
+            if self._statuses[index] == FileStatus.PENDING and path in self._priority_candidates:
+                return path
+        return None
+
+    def _update_priority_button(self):
+        self._priority_btn.setVisible(self._priority_target() is not None)
+
+    def _request_priority(self):
+        path = self._priority_target()
+        if path is not None:
+            self.priority_requested.emit(path)
+
+    def move_before(self, path: Path, before_path: Path) -> bool:
+        """Apply a confirmed priority change without reopening the current file."""
+        try:
+            source = self._files.index(path)
+            before = self._files.index(before_path)
+        except ValueError:
+            return False
+        destination = before - 1 if source < before else before
+        if source == destination or self._statuses[source] != FileStatus.PENDING:
+            return False
+
+        # A model move keeps the persistent indexes, selection and live row widgets.
+        root = QModelIndex()
+        with QSignalBlocker(self._list):
+            if not self._list.model().moveRow(root, source, root, before):
+                return False
+            for entries in (self._files, self._statuses, self._rows):
+                entries.insert(destination, entries.pop(source))
+        self._append_animation.stop()
+        self._reveal.hide()
+        self._priority_candidates.discard(path)
+        self._update_priority_button()
+        if self.selected_path == path:
+            self._list.scrollToItem(self._list.item(destination))
+        self.files_changed.emit()
+        return True
 
     def _update_visibility(self):
         has_files = len(self._files) > 0
@@ -279,19 +482,55 @@ class FileQueuePanel(QWidget):
     def files(self) -> list[Path]:
         return list(self._files)
 
-    def set_status(self, index: int, status: str):
+    @property
+    def selected_path(self) -> Path | None:
+        return self._selected_path
+
+    def selected_paths(self) -> list[Path]:
+        rows = sorted(self._list.row(item) for item in self._list.selectedItems())
+        return [self._files[row] for row in rows]
+
+    def checked_paths(self) -> list[Path]:
+        return [path for path, row in zip(self._files, self._rows) if row.retry_check.isChecked()]
+
+    def set_checked_paths(self, paths: list[Path]):
+        checked = set(paths)
+        changed = False
+        for path, row in zip(self._files, self._rows):
+            state = path in checked
+            if row.retry_check.isChecked() == state:
+                continue
+            with QSignalBlocker(row.retry_check):
+                row.retry_check.setChecked(state)
+            changed = True
+        if changed:
+            self.checked_changed.emit()
+
+    def select_file(self, index: int):
+        if 0 <= index < len(self._files):
+            with QSignalBlocker(self._list):
+                self._list.setCurrentRow(index)
+            self._selected_path = self._files[index]
+            self.file_selected.emit(index)
+            self._update_priority_button()
+            self.selection_changed.emit()
+
+    def set_status(self, index: int, status: str, *, reason: str = ""):
         if 0 <= index < len(self._statuses):
-            self._statuses[index] = status
-            self._rows[index].set_status(status)
+            self._update_status(index, status, reason)
+            self._update_priority_button()
+
+    def _update_status(self, index: int, status: str, reason: str = ""):
+        self._statuses[index] = status
+        row = self._rows[index]
+        row.set_status(status, reason)
+        item = self._list.item(index)
+        item.setToolTip(row.toolTip())
+        item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, row.accessibleDescription())
 
     def set_progress(self, index: int, frac: float):
         if 0 <= index < len(self._rows):
             self._rows[index].set_progress(frac)
-
-    def set_all_pending(self):
-        for i in range(len(self._statuses)):
-            self._statuses[i] = FileStatus.PENDING
-            self._rows[i].set_status(FileStatus.PENDING)
 
     @property
     def statuses(self) -> list[str]:
@@ -305,11 +544,15 @@ class FileQueuePanel(QWidget):
         return [i for i, s in enumerate(self._statuses)
                 if s == FileStatus.ERROR]
 
+    def retry_indices(self) -> list[int]:
+        return [i for i, status in enumerate(self._statuses)
+                if status in (FileStatus.ERROR, FileStatus.DEFERRED)]
+
     def reset_to_pending(self, indices: list[int]):
         for i in indices:
             if 0 <= i < len(self._statuses):
-                self._statuses[i] = FileStatus.PENDING
-                self._rows[i].set_status(FileStatus.PENDING)
+                self._update_status(i, FileStatus.PENDING)
+        self._update_priority_button()
 
     def set_enabled(self, enabled: bool):
         # While a run is in progress we still allow *adding* files (they simply
@@ -331,13 +574,21 @@ class FileQueuePanel(QWidget):
     def dropEvent(self, event):
         paths = []
         for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
             p = Path(url.toLocalFile())
             if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS:
                 paths.append(p)
             elif p.is_dir():
-                for ext in SUPPORTED_EXTENSIONS:
-                    paths.extend(p.glob(f"*{ext}"))
-        self._add_paths(paths)
+                try:
+                    paths.extend(sorted(
+                        (child for child in p.iterdir()
+                         if child.is_file() and child.suffix.lower() in SUPPORTED_EXTENSIONS),
+                        key=lambda child: child.name.casefold(),
+                    ))
+                except OSError as exc:
+                    logger.warning("Не удалось прочитать папку %s: %s", p, exc)
+        self.add_paths(paths)
         event.acceptProposedAction()
 
     def _on_add_files(self):
@@ -346,38 +597,94 @@ class FileQueuePanel(QWidget):
             self, "Выберите аудио/видео файлы", "",
             f"Медиа файлы ({exts});;Все файлы (*)",
         )
-        self._add_paths([Path(f) for f in files])
+        self.add_paths([Path(f) for f in files])
 
     def _on_remove_selected(self):
-        indices = sorted(
-            {self._list.row(item) for item in self._list.selectedItems()},
-            reverse=True,
-        )
-        for i in indices:
-            self._files.pop(i)
-            self._statuses.pop(i)
-            self._rows.pop(i)
-            self._list.takeItem(i)
-        self._update_visibility()
-        self.files_changed.emit()
+        self._remove(sorted(self._list.row(item) for item in self._list.selectedItems()))
 
     def _on_clear(self):
-        self._files.clear()
-        self._statuses.clear()
-        self._rows.clear()
-        self._list.clear()
+        self._remove(list(range(len(self._files))))
+
+    def _remove(self, indices: list[int]):
+        if not indices:
+            return
+        removed = [self._files[i] for i in indices]
+        if self.confirm_removal is not None and not self.confirm_removal(removed):
+            return
+        removed_paths = set(removed)
+        checked_removed = any(self._rows[i].retry_check.isChecked() for i in indices)
+        if self._selected_path in removed_paths:
+            self._selected_path = None
+        current_removed = self._list.currentRow() in indices
+        self._append_animation.stop()
+        self._reveal.hide()
+        self._notice_timer.stop()
+        self._header.setText("Файлы")
+        with QSignalBlocker(self._list):
+            if len(indices) == len(self._files):
+                self._list.clear()
+                self._files.clear()
+                self._statuses.clear()
+                self._rows.clear()
+            else:
+                for i in reversed(indices):
+                    self._files.pop(i)
+                    self._statuses.pop(i)
+                    self._rows.pop(i)
+                    self._list.takeItem(i)
+                if current_removed:
+                    self._list.setCurrentRow(-1)
+        self._probe_queue = deque(p for p in self._probe_queue if p not in removed_paths)
+        for path in removed_paths:
+            self._durations.pop(path, None)
+        self._priority_candidates.difference_update(removed_paths)
+        self._update_priority_button()
         self._update_visibility()
         self.files_changed.emit()
+        if checked_removed:
+            self.checked_changed.emit()
 
-    def _add_paths(self, paths: list[Path]):
-        existing = {f.resolve() for f in self._files}
+    def _stop_following(self):
+        self._follow_end = False
+
+    def _animate_append(self, progress: float):
+        scrollbar = self._list.verticalScrollBar()
+        if self._follow_end:
+            distance = scrollbar.maximum() - self._scroll_start
+            scrollbar.setValue(self._scroll_start + round(distance * progress))
+        viewport = self._list.viewport()
+        first = self._list.item(self._first_new_row)
+        if first is None:
+            return
+        top = max(0, self._list.visualItemRect(first).top())
+        self._reveal.setGeometry(0, top, viewport.width(), max(0, viewport.height() - top))
+        self._opacity.setOpacity(1.0 - progress)
+
+    def add_paths(self, paths: list[Path], *, animate: bool = True):
+        """Append new files, or restore a saved queue (including offline paths) silently."""
+        scrollbar = self._list.verticalScrollBar()
+        following = scrollbar.value() >= scrollbar.maximum() - 2
+        if self._append_animation.state() == QVariantAnimation.State.Running:
+            following = following or self._follow_end
+        first_new = len(self._files)
+        scroll_start = scrollbar.value()
+        existing = set(self._files)
         for p in paths:
-            if p.resolve() in existing:
+            p = p.resolve()
+            if p in existing:
+                continue
+            if animate and p.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 continue
             try:
-                size_mb = p.stat().st_size / 1e6
+                info = p.stat()
             except OSError:
+                if animate:
+                    continue
                 size_mb = -1
+            else:
+                if animate and not stat.S_ISREG(info.st_mode):
+                    continue
+                size_mb = info.st_size / 1e6
             logger.info("Очередь: добавлен файл %s (%.1f МБ, %s)",
                         p.name, size_mb, p.suffix.lower())
             self._files.append(p)
@@ -385,11 +692,11 @@ class FileQueuePanel(QWidget):
             index = len(self._files) - 1
 
             row = _FileRow(p.name)
-            row.set_status(FileStatus.PENDING)
-            row.set_duration(0)
+            row.retry_check.toggled.connect(self.checked_changed)
             self._rows.append(row)
 
             item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, p.name)
             # Fixed, comfortable height: two text lines + room for the inline
             # progress bar, so names are readable and rows never collapse.
             hint = row.sizeHint()
@@ -397,8 +704,30 @@ class FileQueuePanel(QWidget):
             item.setSizeHint(hint)
             self._list.addItem(item)
             self._list.setItemWidget(item, row)
+            self._update_status(index, FileStatus.PENDING)
 
-            existing.add(p.resolve())
+            existing.add(p)
             self._enqueue_probe(index)
+        added = len(self._files) - first_new
+        if not added:
+            return
         self._update_visibility()
+        if animate:
+            self._append_animation.stop()
+            self._notice_timer.stop()
+            self._header.setText("Файлы")
+            self._follow_end = following
+            self._scroll_start = scroll_start
+            self._first_new_row = first_new
+            self._list.doItemsLayout()
+            scrollbar.setValue(scroll_start)
+            if following:
+                self._reveal.show()
+                self._reveal.raise_()
+                self._animate_append(0.0)
+                self._append_animation.start()
+            else:
+                self._reveal.hide()
+                self._header.setText(f"Файлы · Добавлено: {added}")
+                self._notice_timer.start(2200)
         self.files_changed.emit()

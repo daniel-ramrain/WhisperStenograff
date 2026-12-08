@@ -48,6 +48,8 @@ class AudioPlayer(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("audioPlayer")
+        self._selected_path: Path | None = None
+        self._pending_start_ms: int | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 6, 10, 6)
@@ -72,6 +74,7 @@ class AudioPlayer(QWidget):
         self._play_btn = QPushButton("▶")
         self._play_btn.setObjectName("playBtn")
         self._play_btn.setFixedWidth(40)
+        self._play_btn.setEnabled(False)
         self._play_btn.clicked.connect(self._toggle_play)
         transport.addWidget(self._play_btn)
 
@@ -99,6 +102,7 @@ class AudioPlayer(QWidget):
             self._player.positionChanged.connect(self._on_position)
             self._player.durationChanged.connect(self._on_duration)
             self._player.playbackStateChanged.connect(self._on_state)
+            self._player.mediaStatusChanged.connect(self._on_media_status)
             self._player.errorOccurred.connect(self._on_error)
         else:
             self._player = None
@@ -110,43 +114,66 @@ class AudioPlayer(QWidget):
         return AUDIO_AVAILABLE
 
     def set_source(self, path: Path | None):
-        if not AUDIO_AVAILABLE:
+        """Select a file. Loading media is deferred until the user asks to play."""
+        if not AUDIO_AVAILABLE or self._selected_path == path:
             return
-        self._player.stop()
-        if path is None:
+        self._pending_start_ms = None
+        self._selected_path = path
+        if not self._player.source().isEmpty():
+            self._player.stop()
             self._player.setSource(QUrl())
-            self._slider.setRange(0, 0)
-            self._cur_label.setText("00:00")
-            self._dur_label.setText("00:00")
-            self._video.setVisible(False)
+        self._slider.setRange(0, 0)
+        self._cur_label.setText("00:00")
+        self._dur_label.setText("00:00")
+        self._video.setVisible(False)
+        self._play_btn.setEnabled(path is not None)
+
+    def _on_media_status(self, status):
+        if status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self._pending_start_ms = None
+        if self._pending_start_ms is None or status not in (
+            QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia,
+        ):
             return
-        is_video = is_video_file(path)
-        # Breadcrumb: if the media plugin crashes natively here, this is the last
-        # line in the log and points straight at the culprit file.
-        logger.info("Плеер: загружаю превью %s (видео=%s)", path.name, is_video)
-        self._video.setVisible(is_video)
-        self._player.setSource(QUrl.fromLocalFile(str(path)))
+        start = self._pending_start_ms
+        self._pending_start_ms = None
+        self._player.setPosition(start)
+        self._player.play()
 
     def _on_error(self, error, error_string: str = ""):
         logger.error("Ошибка плеера (QMediaPlayer): %s — %s", error, error_string)
 
     def play_from(self, seconds: float):
-        if not AUDIO_AVAILABLE:
+        if not AUDIO_AVAILABLE or self._selected_path is None:
             return
-        self._player.setPosition(int(max(0.0, seconds) * 1000))
+        start = int(max(0.0, seconds) * 1000)
+        url = QUrl.fromLocalFile(str(self._selected_path))
+        status = self._player.mediaStatus()
+        if self._player.source() != url or status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self._pending_start_ms = start
+            logger.info("Плеер: загружаю превью %s", self._selected_path.name)
+            self._video.setVisible(is_video_file(self._selected_path))
+            self._player.setSource(url)
+            return
+        if status == QMediaPlayer.MediaStatus.LoadingMedia:
+            self._pending_start_ms = start
+            return
+        self._player.setPosition(start)
         self._player.play()
 
     def stop(self):
         if AUDIO_AVAILABLE:
+            self._pending_start_ms = None
             self._player.stop()
 
     def _toggle_play(self):
-        if not AUDIO_AVAILABLE:
+        if not AUDIO_AVAILABLE or self._selected_path is None:
             return
         if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self._player.pause()
         else:
-            self._player.play()
+            self.play_from(0 if self._player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia
+                           else self._player.position() / 1000)
 
     def _on_position(self, ms: int):
         if not self._slider.isSliderDown():

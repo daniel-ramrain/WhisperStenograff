@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from transcribe import TranscribeResult
+from transcribe import Segment, TranscribeResult
+from ui.queue_state import atomic_write_json, read_diarization_pending
 
 
 def _ts(seconds: float) -> str:
@@ -44,8 +45,11 @@ def export_srt(result: TranscribeResult, path: Path) -> Path:
     return path
 
 
-def export_json(result: TranscribeResult, path: Path) -> Path:
+def export_json(result: TranscribeResult, path: Path, *, source_path: Path | None = None) -> Path:
+    no_speech = result.no_speech
     data = {
+        "status": "no_speech" if no_speech else "done",
+        "diarization_pending": result.diarization_pending and not no_speech,
         "language": result.language,
         "duration_audio": round(result.duration_audio, 2),
         "duration_processing": round(result.duration_processing, 2),
@@ -60,8 +64,22 @@ def export_json(result: TranscribeResult, path: Path) -> Path:
             for seg in result.segments
         ],
     }
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    if source_path is not None:
+        data["source_path"] = str(source_path.resolve())
+    atomic_write_json(path, data, indent=2)
     return path
+
+
+def load_json_result(path: Path) -> TranscribeResult:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    result = TranscribeResult(
+        segments=[Segment(**segment) for segment in data["segments"]],
+        language=data["language"],
+        duration_audio=data["duration_audio"],
+        duration_processing=data["duration_processing"],
+    )
+    result.diarization_pending = read_diarization_pending(data, no_speech=result.no_speech)
+    return result
 
 
 def export_docx(result: TranscribeResult, path: Path) -> Path:
@@ -91,6 +109,9 @@ def export_docx(result: TranscribeResult, path: Path) -> Path:
 
     doc.add_paragraph()
 
+    if result.no_speech:
+        doc.add_paragraph("Речь не обнаружена.")
+
     current_speaker = None
     for seg in result.segments:
         if seg.speaker != current_speaker:
@@ -112,11 +133,12 @@ def export_docx(result: TranscribeResult, path: Path) -> Path:
     return path
 
 
-def export_all(result: TranscribeResult, output_dir: Path, stem: str) -> dict[str, Path]:
+def export_all(result: TranscribeResult, output_dir: Path, stem: str, *,
+               source_path: Path | None = None) -> dict[str, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     return {
         "txt": export_txt(result, output_dir / f"{stem}.txt"),
         "srt": export_srt(result, output_dir / f"{stem}.srt"),
-        "json": export_json(result, output_dir / f"{stem}.json"),
         "docx": export_docx(result, output_dir / f"{stem}.docx"),
+        "json": export_json(result, output_dir / f"{stem}.json", source_path=source_path),
     }

@@ -1,51 +1,231 @@
-"""Persist the file queue between sessions.
-
-Stores just the list of file paths so that if the app is closed (or crashes)
-mid-way, the user can pick up where they left off instead of re-adding files.
-"""
+"""Persist the queue, completed results, and processing issues."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import stat
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 logger = logging.getLogger(__name__)
 
-_STATE_PATH = Path(__file__).resolve().parent.parent / "tmp" / "queue.json"
+_PROJECT_DIR = Path(__file__).resolve().parent.parent
+_DEFAULT_STATE_PATH = _PROJECT_DIR / "tmp" / "queue.json"
+_STATE_PATH = _DEFAULT_STATE_PATH
+
+FileFingerprint = tuple[int, int]
 
 
-def save_queue(paths: list[Path]) -> None:
-    """Write the current queue paths to disk. Best effort, never raises."""
+def file_fingerprint(path: Path) -> FileFingerprint | None:
     try:
-        _STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        data = {"files": [str(p) for p in paths]}
-        _STATE_PATH.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        info = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_size, info.st_mtime_ns
+
+
+@dataclass(frozen=True)
+class QueueCompletion:
+    source: FileFingerprint
+    outputs: dict[str, tuple[Path, FileFingerprint]]
+    no_speech: bool
+    diarization_pending: bool = False
+
+    @property
+    def json_path(self) -> Path:
+        return self.outputs["json"][0]
+
+    def is_current(self, path: Path) -> bool:
+        return file_fingerprint(path) == self.source and all(
+            file_fingerprint(output_path) == fingerprint
+            for output_path, fingerprint in self.outputs.values()
         )
-    except Exception as exc:
-        logger.debug("Не удалось сохранить очередь: %s", exc)
 
 
-def load_queue() -> list[Path]:
-    """Return previously saved queue paths that still exist on disk."""
-    if not _STATE_PATH.exists():
-        return []
+@dataclass(frozen=True)
+class QueueIssue:
+    source: FileFingerprint | None
+    reason: str
+    deferred: bool = False
+
+    def is_current(self, path: Path) -> bool:
+        # A missing or unreadable source becomes eligible again once accessible.
+        return file_fingerprint(path) == self.source
+
+
+@dataclass(frozen=True)
+class QueueEntry:
+    path: Path
+    completion: QueueCompletion | None = None
+    issue: QueueIssue | None = None
+
+
+def read_diarization_pending(payload: Mapping[str, object], *, no_speech: bool) -> bool:
+    pending = payload.get("diarization_pending", False)
+    if not isinstance(pending, bool) or (pending and no_speech):
+        raise ValueError("Некорректный статус ожидающей диаризации.")
+    return pending
+
+
+def record_completion(
+    source_path: Path,
+    source_before: FileFingerprint | None,
+    outputs: Mapping[str, Path],
+    *,
+    no_speech: bool,
+) -> QueueCompletion:
+    if source_before is None or file_fingerprint(source_path) != source_before:
+        raise OSError("Исходный файл изменился во время обработки.")
+    if "json" not in outputs:
+        raise ValueError("Экспорт JSON отсутствует.")
+
+    recorded_outputs = {}
+    for key, path in outputs.items():
+        path = path.resolve()
+        fingerprint = file_fingerprint(path)
+        if fingerprint is None:
+            raise OSError(f"Экспорт не найден: {path.name}")
+        recorded_outputs[key] = (path, fingerprint)
+
+    json_path, _ = recorded_outputs["json"]
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    status = "no_speech" if no_speech else "done"
+    if (not isinstance(payload, dict) or not isinstance(payload.get("segments"), list)
+            or payload.get("source_path") != str(source_path.resolve())
+            or payload.get("status") != status):
+        raise ValueError("Экспортированный JSON не соответствует исходному файлу и статусу.")
+    pending = read_diarization_pending(payload, no_speech=no_speech)
+    return QueueCompletion(source_before, recorded_outputs, no_speech, pending)
+
+
+def _entry_to_json(entry: QueueEntry) -> dict:
+    data = {"path": str(entry.path.absolute())}
+    if entry.completion is not None:
+        data["completion"] = {
+            "source": entry.completion.source,
+            "outputs": {name: [str(path), stamp]
+                        for name, (path, stamp) in entry.completion.outputs.items()},
+            "no_speech": entry.completion.no_speech,
+            "diarization_pending": entry.completion.diarization_pending,
+        }
+    if entry.issue is not None:
+        data["issue"] = {
+            "source": entry.issue.source,
+            "reason": entry.issue.reason,
+            "deferred": entry.issue.deferred,
+        }
+    return data
+
+
+def atomic_write_json(path: Path, data: dict, *, indent: int | None = None) -> None:
+    """Replace a JSON file only after the new contents were written."""
+    temporary_path = None
     try:
-        data = json.loads(_STATE_PATH.read_text(encoding="utf-8"))
-    except Exception as exc:
-        logger.debug("Не удалось прочитать сохранённую очередь: %s", exc)
-        return []
-    result: list[Path] = []
-    for raw in data.get("files", []):
-        p = Path(raw)
-        if p.is_file():
-            result.append(p)
-    return result
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            json.dump(data, temporary, ensure_ascii=False, indent=indent)
+        temporary_path.replace(path)
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Не удалось убрать временный файл JSON", exc_info=True)
 
 
-def clear_queue() -> None:
+def saved_result_path(source: Path, fingerprint: FileFingerprint) -> Path:
+    """Canonical editor result, specific to this version of the recording."""
+    identity = f"{source.resolve()}|{fingerprint[0]}|{fingerprint[1]}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    root = _PROJECT_DIR if _STATE_PATH == _DEFAULT_STATE_PATH else _STATE_PATH.parent
+    return root / "result-state" / f"{digest}.json"
+
+
+def existing_saved_result_path(source: Path, fingerprint: FileFingerprint) -> Path:
+    current = saved_result_path(source, fingerprint)
+    if current.is_file():
+        return current
+    legacy = _STATE_PATH.parent / "edited-results" / current.name
+    return legacy if legacy.is_file() else current
+
+
+def save_queue(entries: list[QueueEntry]) -> bool:
     try:
-        _STATE_PATH.unlink(missing_ok=True)
-    except Exception:
+        atomic_write_json(_STATE_PATH, {"files": [_entry_to_json(entry) for entry in entries]})
+        return True
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning("Не удалось сохранить очередь: %s", exc)
+        return False
+
+
+def _read_fingerprint(raw) -> FileFingerprint:
+    size, mtime_ns = raw
+    if type(size) is not int or type(mtime_ns) is not int:
+        raise ValueError("Invalid file fingerprint")
+    return size, mtime_ns
+
+
+def _read_completion(raw) -> QueueCompletion | None:
+    try:
+        source = _read_fingerprint(raw["source"])
+        outputs = {key: (Path(path), _read_fingerprint(stamp))
+                   for key, (path, stamp) in raw["outputs"].items()}
+        no_speech = raw["no_speech"]
+        if "json" in outputs and isinstance(no_speech, bool):
+            pending = read_diarization_pending(raw, no_speech=no_speech)
+            return QueueCompletion(source, outputs, no_speech, pending)
+    except (AttributeError, KeyError, TypeError, ValueError):
         pass
+    return None
+
+
+def _read_issue(raw: object) -> QueueIssue | None:
+    if not isinstance(raw, dict):
+        return None
+    reason = raw.get("reason")
+    deferred = raw.get("deferred", False)
+    if not isinstance(reason, str) or not reason.strip() or not isinstance(deferred, bool):
+        return None
+    try:
+        source = raw["source"]
+        if source is not None:
+            source = _read_fingerprint(source)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return QueueIssue(source, reason, deferred)
+
+
+def load_queue() -> list[QueueEntry]:
+    """Read current records and legacy queues that stored only paths."""
+    try:
+        payload = json.loads(_STATE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        logger.warning("Не удалось прочитать сохранённую очередь: %s", exc)
+        return []
+
+    files = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(files, list):
+        return []
+    entries = []
+    for raw in files:
+        if isinstance(raw, str) and raw:
+            entries.append(QueueEntry(Path(raw)))
+        elif isinstance(raw, dict) and isinstance(raw.get("path"), str) and raw["path"]:
+            entries.append(QueueEntry(
+                Path(raw["path"]),
+                _read_completion(raw.get("completion")),
+                _read_issue(raw.get("issue")),
+            ))
+    return entries

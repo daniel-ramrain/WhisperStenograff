@@ -24,6 +24,7 @@ tmp/
 # App runtime
 config.json
 output/
+/result-state/
 pip-cache/
 logs/
 models-cache/

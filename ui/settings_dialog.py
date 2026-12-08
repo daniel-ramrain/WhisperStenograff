@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWidget,
-    QLabel, QComboBox, QSpinBox, QLineEdit, QCheckBox,
+    QLabel, QLineEdit, QCheckBox,
     QPushButton, QFileDialog, QGroupBox, QMessageBox,
 )
+
+from ui.settings_controls import SpeakerCountField, WheelSafeComboBox, WheelSafeSpinBox
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
 DEFAULT_OUTPUT = Path(__file__).resolve().parent.parent / "output"
@@ -52,11 +55,22 @@ DEFAULTS = {
     "batch_size": 4,
     "diarize": True,
     "speakers": 0,
+    "min_speakers": None,
+    "max_speakers": None,
+    "archive_mode": False,
     "hf_token": "",
     "output_dir": str(DEFAULT_OUTPUT),
     "device": "cuda",
+    "background_cpu": False,
+    "cpu_threads": 4,
+    "retry_smaller_batch": False,
     "preset": "quality",
 }
+
+
+def normalize_cpu_threads(value: object) -> int:
+    count = value if type(value) is int else DEFAULTS["cpu_threads"]
+    return min(max(1, count), os.cpu_count() or 1)
 
 
 def _link(url: str, text: str) -> str:
@@ -102,7 +116,7 @@ class SettingsDialog(QDialog):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Модель:"))
-        self._model = QComboBox()
+        self._model = WheelSafeComboBox()
         for value, label in MODEL_CHOICES:
             self._model.addItem(label, value)
         row.addWidget(self._model, stretch=1)
@@ -110,7 +124,7 @@ class SettingsDialog(QDialog):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Язык:"))
-        self._lang = QComboBox()
+        self._lang = WheelSafeComboBox()
         self._lang.addItems(["ru", "en", "de", "fr", "es", "zh", "ja", "ko", "uk", "ar"])
         self._lang.setEditable(True)
         row.addWidget(self._lang)
@@ -118,14 +132,14 @@ class SettingsDialog(QDialog):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Точность:"))
-        self._compute = QComboBox()
+        self._compute = WheelSafeComboBox()
         self._compute.addItems(["float16", "int8", "float32"])
         row.addWidget(self._compute)
         layout.addLayout(row)
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Размер батча:"))
-        self._batch = QSpinBox()
+        self._batch = WheelSafeSpinBox()
         self._batch.setRange(1, 32)
         self._batch.setValue(4)
         self._batch.setToolTip("Уменьшите до 1 при нехватке видеопамяти")
@@ -144,14 +158,12 @@ class SettingsDialog(QDialog):
         self._diarize.setChecked(True)
         layout.addWidget(self._diarize)
 
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Спикеры:"))
-        self._speakers = QSpinBox()
-        self._speakers.setRange(0, 20)
-        self._speakers.setValue(0)
-        self._speakers.setSpecialValueText("Авто")
-        row.addWidget(self._speakers)
-        layout.addLayout(row)
+        self._archive_mode = QCheckBox("Архив: сначала только текст")
+        self._archive_mode.setToolTip("Разделение по спикерам можно запустить позже для выбранных файлов.")
+        layout.addWidget(self._archive_mode)
+
+        self._speakers = SpeakerCountField()
+        layout.addWidget(self._speakers)
 
         group = QGroupBox("Токен HuggingFace")
         g_layout = QVBoxLayout(group)
@@ -204,7 +216,7 @@ class SettingsDialog(QDialog):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Устройство:"))
-        self._device = QComboBox()
+        self._device = WheelSafeComboBox()
         self._device.addItems(["cuda", "cpu"])
         row.addWidget(self._device)
         layout.addLayout(row)
@@ -218,6 +230,31 @@ class SettingsDialog(QDialog):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
+        self._background_cpu = QCheckBox("Фоновая обработка на CPU")
+        self._background_cpu.setToolTip(
+            "Для распознавания используется процессор с выбранным числом потоков."
+        )
+        layout.addWidget(self._background_cpu)
+
+        row = QHBoxLayout()
+        threads_label = QLabel("Потоки CPU:")
+        threads_label.setEnabled(False)
+        row.addWidget(threads_label)
+        self._cpu_threads = WheelSafeSpinBox()
+        self._cpu_threads.setRange(1, os.cpu_count() or 1)
+        self._cpu_threads.setEnabled(False)
+        threads_label.setBuddy(self._cpu_threads)
+        row.addWidget(self._cpu_threads)
+        row.addStretch()
+        layout.addLayout(row)
+
+        self._background_cpu.toggled.connect(self._device.setDisabled)
+        self._background_cpu.toggled.connect(threads_label.setEnabled)
+        self._background_cpu.toggled.connect(self._cpu_threads.setEnabled)
+
+        self._retry_smaller_batch = QCheckBox("Повторить с меньшим батчем при нехватке памяти")
+        self._retry_smaller_batch.setToolTip("Одна попытка для текущего файла при сбое распознавания.")
+        layout.addWidget(self._retry_smaller_batch)
         layout.addStretch()
         return w
 
@@ -262,10 +299,14 @@ class SettingsDialog(QDialog):
             "compute_type": self._compute.currentText(),
             "batch_size": self._batch.value(),
             "diarize": self._diarize.isChecked(),
-            "speakers": self._speakers.value(),
+            "archive_mode": self._archive_mode.isChecked(),
+            **self._speakers.settings(),
             "hf_token": self._hf_token.text().strip(),
             "output_dir": self._output_dir.text(),
             "device": self._device.currentText(),
+            "background_cpu": self._background_cpu.isChecked(),
+            "cpu_threads": self._cpu_threads.value(),
+            "retry_smaller_batch": self._retry_smaller_batch.isChecked(),
         }
         # Keep the preset in sync: manual model/batch edits become "custom".
         data["preset"] = preset_from_config(data) or "custom"
@@ -307,9 +348,13 @@ class SettingsDialog(QDialog):
             self._compute.setCurrentIndex(idx)
         self._batch.setValue(data.get("batch_size", 4))
         self._diarize.setChecked(data.get("diarize", True))
-        self._speakers.setValue(data.get("speakers", 0))
+        self._archive_mode.setChecked(data.get("archive_mode") is True)
+        self._speakers.load(data)
         self._hf_token.setText(data.get("hf_token", ""))
         self._output_dir.setText(data.get("output_dir", str(DEFAULT_OUTPUT)))
         idx = self._device.findText(data.get("device", "cuda"))
         if idx >= 0:
             self._device.setCurrentIndex(idx)
+        self._cpu_threads.setValue(normalize_cpu_threads(data.get("cpu_threads")))
+        self._background_cpu.setChecked(data.get("background_cpu") is True)
+        self._retry_smaller_batch.setChecked(data.get("retry_smaller_batch") is True)

@@ -8,12 +8,12 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# Qt's bundled ffmpeg media plugin (ffmpegmediaplugin.dll, Qt 6.11) crashes the
-# whole app with an access violation (0xc0000005) when loading some files on
-# Windows. Force the native Windows (Media Foundation) backend, which is stable
-# for preview playback. Must be set before QtMultimedia loads its plugin.
-if sys.platform == "win32":
-    os.environ.setdefault("QT_MEDIA_BACKEND", "windows")
+# Media backend note: we use Qt's default (ffmpeg) backend because it actually
+# renders video in QVideoWidget — the Windows (Media Foundation) backend shows a
+# black frame in PySide6 6.11. The earlier crash (ffmpegmediaplugin.dll access
+# violation) was triggered by the duration probe spawning several QMediaPlayers
+# at once on add; that probe now uses ffprobe (a subprocess), so the single
+# preview player on the ffmpeg backend is safe.
 
 import paths  # noqa: F401  # redirect model caches into the project folder
 

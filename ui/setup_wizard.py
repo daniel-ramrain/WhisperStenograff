@@ -9,9 +9,11 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QWizard, QWizardPage, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QComboBox, QSpinBox, QPushButton,
+    QLabel, QLineEdit, QPushButton,
     QFileDialog, QMessageBox,
 )
+
+from ui.settings_controls import WheelSafeComboBox, WheelSafeSpinBox
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
 DEFAULT_OUTPUT = Path(__file__).resolve().parent.parent / "output"
@@ -84,7 +86,7 @@ class ModelPage(QWizardPage):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Модель:"))
-        self._model = QComboBox()
+        self._model = WheelSafeComboBox()
         self._model.addItems(["large-v3", "large-v3-turbo", "medium", "small", "base", "tiny"])
         row.addWidget(self._model)
         layout.addLayout(row)
@@ -102,7 +104,7 @@ class ModelPage(QWizardPage):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Язык:"))
-        self._lang = QComboBox()
+        self._lang = WheelSafeComboBox()
         self._lang.addItems(["ru", "en", "de", "fr", "es", "zh", "ja", "ko", "uk", "ar"])
         self._lang.setEditable(True)
         row.addWidget(self._lang)
@@ -110,7 +112,7 @@ class ModelPage(QWizardPage):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Точность:"))
-        self._compute = QComboBox()
+        self._compute = WheelSafeComboBox()
         self._compute.addItems(["float16", "int8", "float32"])
         row.addWidget(self._compute)
         layout.addLayout(row)
@@ -127,7 +129,7 @@ class ModelPage(QWizardPage):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Размер батча:"))
-        self._batch = QSpinBox()
+        self._batch = WheelSafeSpinBox()
         self._batch.setRange(1, 32)
         self._batch.setValue(4)
         row.addWidget(self._batch)

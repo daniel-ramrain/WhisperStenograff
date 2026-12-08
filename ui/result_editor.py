@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from collections.abc import Iterable
+from dataclasses import replace
+from pathlib import Path
+
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QBrush
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QWidget, QTableWidget, QTableWidgetItem,
-    QHeaderView, QLabel, QLineEdit, QPushButton, QInputDialog, QStackedWidget,
+    QAbstractItemDelegate, QAbstractItemView, QHeaderView, QLabel, QLineEdit,
+    QPushButton, QInputDialog, QStackedWidget,
 )
 
-from transcribe import TranscribeResult, Segment
+from transcribe import TranscribeResult
 
 # Distinct, readable speaker colors (dark text sits on top of these).
 _SPEAKER_COLORS = [
@@ -18,6 +23,13 @@ _SPEAKER_COLORS = [
     "#94e2d5", "#eba0ac",
 ]
 _HIGHLIGHT = QColor("#313244")
+_EMPTY_HINT = (
+    '<div style="text-align:center; color:#6c7086;">'
+    '<span style="font-size:34px;">📝</span><br><br>'
+    '<b style="font-size:15px;">Здесь появится транскрипт</b><br>'
+    '<span style="font-size:12px;">Добавьте файлы слева и нажмите «Запустить».<br>'
+    'Готовый текст можно редактировать, искать и слушать по фрагментам.</span></div>'
+)
 
 
 def _ts_short(seconds: float) -> str:
@@ -33,18 +45,23 @@ class ResultEditor(QWidget):
     """Editable transcript with audio scrubbing and speaker management."""
 
     seek_requested = Signal(float)
+    edited = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._result: TranscribeResult | None = None
         self._speaker_colors: dict[str, str] = {}
         self._highlight_row: int = -1
+        self._source_path: Path | None = None
+        self._dirty = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self._header = QLabel("Результаты")
+        self._header = QLabel("Транскрипт")
+        self._header.setTextFormat(Qt.TextFormat.PlainText)
+        self._header.setWordWrap(True)
         self._header.setObjectName("heading")
         layout.addWidget(self._header)
 
@@ -55,17 +72,11 @@ class ResultEditor(QWidget):
         empty = QWidget()
         empty_layout = QVBoxLayout(empty)
         empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint = QLabel(
-            '<div style="text-align:center; color:#6c7086;">'
-            '<span style="font-size:34px;">📝</span><br><br>'
-            '<b style="font-size:15px;">Здесь появится транскрипт</b><br>'
-            '<span style="font-size:12px;">'
-            'Добавьте файлы слева и нажмите «Запустить».<br>'
-            'Готовый текст можно редактировать, искать и слушать по фрагментам.'
-            '</span></div>'
-        )
-        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        empty_layout.addWidget(hint)
+        self._empty_hint = QLabel()
+        self._empty_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self._empty_hint.setWordWrap(True)
+        self._empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(self._empty_hint)
         self._stack.addWidget(empty)
 
         # --- Content state ---
@@ -99,20 +110,29 @@ class ResultEditor(QWidget):
         self._table.verticalHeader().setVisible(False)
         self._table.setWordWrap(True)
         self._table.cellClicked.connect(self._on_cell_clicked)
+        self._table.itemChanged.connect(self._on_item_changed)
         content_layout.addWidget(self._table)
 
         self._stack.addWidget(content)
-        self._stack.setCurrentIndex(0)
+        self.clear()
 
     # ------------------------------------------------------------------ load
-    def load_result(self, result: TranscribeResult):
-        self._result = result
+    def load_result(self, result: TranscribeResult, *, source_path: Path | None = None,
+                    dirty: bool = False, cell: tuple[int, int] | None = None):
+        if self._table.state() == QAbstractItemView.State.EditingState:
+            if self._source_path == source_path:
+                # A background update must never replace uncommitted typing.
+                return
+            self.flush_edit()
+        if source_path != self._source_path:
+            self._search.clear()
+        self._source_path = source_path
+        self._dirty = dirty
+        # Ignore item changes while populating the widget. Own the list so a
+        # user's edits never mutate the original recognition result.
+        self._result = None
         segments = result.segments
-        self._header.setText(
-            f"Результаты — {len(segments)} сегментов, "
-            f"{len(result.speakers)} спикеров"
-        )
-        self._assign_colors(result.speakers)
+        self._assign_colors(dict.fromkeys(seg.speaker for seg in segments))
         self._rebuild_chips()
 
         self._table.setRowCount(len(segments))
@@ -129,40 +149,91 @@ class ResultEditor(QWidget):
 
             self._table.setItem(row, 2, QTableWidgetItem(seg.text))
 
+        self._table.setCurrentItem(None)
         self._table.resizeRowsToContents()
         self._highlight_row = -1
-        self._stack.setCurrentIndex(1)
+        self._result = replace(result, segments=list(segments))
+        self._update_header()
+        if not segments:
+            self._empty_hint.setTextFormat(Qt.TextFormat.PlainText)
+            self._empty_hint.setText("Можно прослушать запись для проверки.")
+        self._stack.setCurrentIndex(1 if segments else 0)
         self._apply_filter(self._search.text())
+        if cell is not None:
+            row, column = cell
+            if 0 <= row < len(segments) and 0 <= column < self._table.columnCount():
+                self._table.setCurrentCell(row, column)
 
     def clear(self):
-        self._table.setRowCount(0)
-        self._header.setText("Результаты")
+        self.set_file_status("", "")
+
+    def set_file_status(self, filename: str, status: str):
+        self.flush_edit()
         self._result = None
+        self._source_path = None
+        self._dirty = False
+        self._table.setRowCount(0)
+        self._header.setText(filename or "Транскрипт")
+        self._empty_hint.setTextFormat(Qt.TextFormat.PlainText if status else Qt.TextFormat.RichText)
+        self._empty_hint.setText(status or _EMPTY_HINT)
         self._speaker_colors.clear()
         self._clear_chips()
         self._highlight_row = -1
         self._search.clear()
         self._stack.setCurrentIndex(0)
 
-    def get_edited_result(self) -> TranscribeResult | None:
-        if not self._result:
-            return None
-        segments = []
-        for row in range(self._table.rowCount()):
-            orig = self._result.segments[row]
-            speaker = self._table.item(row, 1).text().strip()
-            text = self._table.item(row, 2).text().strip()
-            segments.append(Segment(
-                start=orig.start, end=orig.end, text=text, speaker=speaker,
-            ))
-        return TranscribeResult(
-            segments=segments,
-            language=self._result.language,
-            duration_audio=self._result.duration_audio,
-            duration_processing=self._result.duration_processing,
+    def set_dirty(self, dirty: bool):
+        self._dirty = dirty
+        self._update_header()
+
+    def _update_header(self):
+        if self._result is None:
+            return
+        details = "Речь не обнаружена" if self._result.no_speech else (
+            f"Реплик: {len(self._result.segments)} · Спикеров: {len(self._speaker_colors)}"
         )
+        title = self._source_path.name if self._source_path else "Транскрипт"
+        self._header.setText(" · ".join(part for part in (
+            title, details, "Есть правки" if self._dirty else "",
+        ) if part))
+
+    def current_cell(self) -> tuple[int, int] | None:
+        index = self._table.currentIndex()
+        return (index.row(), index.column()) if index.isValid() else None
+
+    def flush_edit(self):
+        """Commit even when navigation happens before Enter or focus-out."""
+        if self._table.state() == QAbstractItemView.State.EditingState:
+            editor = self._table.indexWidget(self._table.currentIndex())
+            if editor is not None:
+                self._table.commitData(editor)
+                self._table.closeEditor(editor, QAbstractItemDelegate.EndEditHint.NoHint)
+
+    def get_edited_result(self) -> TranscribeResult | None:
+        if self._result is None:
+            return None
+        return replace(self._result, segments=list(self._result.segments))
+
+    def _on_item_changed(self, item: QTableWidgetItem):
+        if self._result is None or item.column() not in (1, 2):
+            return
+        row = item.row()
+        segment = self._result.segments[row]
+        value = item.text()
+        if item.column() == 1:
+            if value == segment.speaker:
+                return
+            self._result.segments[row] = replace(segment, speaker=value)
+            self._refresh_speakers()
+        else:
+            if value == segment.text:
+                return
+            self._result.segments[row] = replace(segment, text=value)
+        self.set_dirty(True)
+        self.edited.emit()
 
     def as_plain_text(self) -> str:
+        self.flush_edit()
         lines = []
         for row in range(self._table.rowCount()):
             t = self._table.item(row, 0).text()
@@ -177,7 +248,7 @@ class ResultEditor(QWidget):
             self.seek_requested.emit(self._result.segments[row].start)
 
     def highlight_at(self, seconds: float):
-        if not self._result:
+        if not self._result or self._table.state() == QAbstractItemView.State.EditingState:
             return
         target = -1
         for row, seg in enumerate(self._result.segments):
@@ -215,7 +286,7 @@ class ResultEditor(QWidget):
             self._table.setRowHidden(row, needle not in sp and needle not in txt)
 
     # ------------------------------------------------------------- speakers
-    def _assign_colors(self, speakers: list[str]):
+    def _assign_colors(self, speakers: Iterable[str]):
         self._speaker_colors.clear()
         for i, sp in enumerate(speakers):
             self._speaker_colors[sp] = _SPEAKER_COLORS[i % len(_SPEAKER_COLORS)]
@@ -248,24 +319,30 @@ class ResultEditor(QWidget):
             self._chips.addWidget(chip)
         self._chips.addStretch()
 
+    def _refresh_speakers(self):
+        speakers = dict.fromkeys(segment.speaker for segment in self._result.segments)
+        self._assign_colors(speakers)
+        with QSignalBlocker(self._table):
+            for row, segment in enumerate(self._result.segments):
+                self._color_speaker_item(self._table.item(row, 1), segment.speaker)
+        self._rebuild_chips()
+
     def _rename_speaker(self, old_name: str):
+        result = self._result
+        if result is None:
+            return
         new_name, ok = QInputDialog.getText(
             self, "Переименовать спикера",
             f"Новое имя для «{old_name}»:", text=old_name,
         )
         new_name = new_name.strip()
-        if not ok or not new_name or new_name == old_name:
+        if not ok or not new_name or new_name == old_name or result is not self._result:
             return
-        for row in range(self._table.rowCount()):
-            item = self._table.item(row, 1)
-            if item and item.text() == old_name:
-                item.setText(new_name)
-        # Re-key the color map so the new name keeps the same color.
-        color = self._speaker_colors.pop(old_name, None)
-        if color:
-            self._speaker_colors[new_name] = color
-        for row in range(self._table.rowCount()):
-            item = self._table.item(row, 1)
-            if item:
-                self._color_speaker_item(item, item.text())
-        self._rebuild_chips()
+        with QSignalBlocker(self._table):
+            for row, segment in enumerate(result.segments):
+                if segment.speaker == old_name:
+                    result.segments[row] = replace(segment, speaker=new_name)
+                    self._table.item(row, 1).setText(new_name)
+        self._refresh_speakers()
+        self.set_dirty(True)
+        self.edited.emit()

@@ -21,15 +21,22 @@ import inspect
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
 
+import numpy as np
+import pandas as pd
 import torch
 import whisperx
+from threadpoolctl import threadpool_limits
+from whisperx.audio import SAMPLE_RATE
 from whisperx.diarize import DiarizationPipeline, assign_word_speakers
 
 logger = logging.getLogger(__name__)
@@ -42,13 +49,16 @@ SUPPORTED_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 # failure in a later step (alignment/diarization) does not throw away the most
 # expensive work (the transcription itself).
 CHECKPOINT_DIR = Path(__file__).resolve().parent / "tmp" / "checkpoints"
+_AUDIO_DECODE_TIMEOUT_SECONDS = 15 * 60
+_AUDIO_CANCEL_POLL_SECONDS = 0.25
+_AUDIO_TERMINATE_TIMEOUT_SECONDS = 2
 
 
-def _mem_line() -> str:
+def _mem_line(*, include_gpu: bool = True) -> str:
     """Short VRAM/RAM snapshot for the log. Best effort, never raises."""
     parts = []
     try:
-        if torch.cuda.is_available():
+        if include_gpu and torch.cuda.is_available():
             free_b, total_b = torch.cuda.mem_get_info()
             used = (total_b - free_b) / 1e9
             parts.append(f"VRAM {used:.1f}/{total_b / 1e9:.1f} ГБ")
@@ -141,8 +151,11 @@ def describe_error(exc: BaseException) -> str:
             "и транскрибация будет сохраняться без разбивки по спикерам."
         )
 
-    ffmpeg_markers = ("ffmpeg", "no such file or directory: 'ffmpeg'", "winerror 2")
-    if any(m in text for m in ffmpeg_markers):
+    if "output file does not contain any stream" in text:
+        return "В файле не найдена аудиодорожка."
+
+    ffmpeg_missing = isinstance(exc, FileNotFoundError) or "no such file or directory: 'ffmpeg'" in text
+    if ffmpeg_missing and ("ffmpeg" in text or "winerror 2" in text):
         return (
             "Не удалось декодировать файл — похоже, не найден ffmpeg.\n\n"
             "Установите ffmpeg (https://ffmpeg.org/download.html) и добавьте его в PATH, "
@@ -165,7 +178,7 @@ class Step(Enum):
 
 
 class TranscriptionCancelled(Exception):
-    """Raised when the user requests a stop between pipeline steps."""
+    """Raised when the user stops the current processing job."""
 
 
 # Relative cost of each step — used to drive an honest overall progress bar.
@@ -207,6 +220,13 @@ class TranscribeConfig:
     diarize: bool = True
     hf_token: Optional[str] = None
     output_dir: Optional[Path] = None
+    cpu_threads: Optional[int] = None
+
+    @property
+    def cpu_thread_limit(self) -> Optional[int]:
+        if self.device == "cpu" and self.cpu_threads is not None and self.cpu_threads > 0:
+            return self.cpu_threads
+        return None
 
     def __post_init__(self):
         if self.device == "cuda" and not torch.cuda.is_available():
@@ -237,10 +257,15 @@ class TranscribeResult:
     duration_audio: float = 0.0
     duration_processing: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    diarization_pending: bool = False
 
     @property
     def speakers(self) -> list[str]:
         return sorted({s.speaker for s in self.segments})
+
+    @property
+    def no_speech(self) -> bool:
+        return not any(segment.text.strip() for segment in self.segments)
 
 
 ProgressCallback = Optional[Callable[[Step, float, str], None]]
@@ -279,6 +304,71 @@ class TranscribeEngine:
         on_progress: ProgressCallback = None,
         should_stop: CancelCallback = None,
     ) -> TranscribeResult:
+        with self._cpu_threads(config.cpu_thread_limit):
+            return self._run(input_path, config, on_progress, should_stop)
+
+    @staticmethod
+    @contextmanager
+    def _cpu_threads(limit: Optional[int]):
+        if limit is None:
+            yield
+            return
+
+        previous = torch.get_num_threads()
+        if previous == limit:
+            yield
+            return
+
+        torch.set_num_threads(limit)
+        try:
+            yield
+        finally:
+            torch.set_num_threads(previous)
+
+    def diarize_result(
+        self,
+        input_path: Path,
+        result: TranscribeResult,
+        config: TranscribeConfig,
+        *,
+        on_progress: ProgressCallback = None,
+        should_stop: CancelCallback = None,
+    ) -> TranscribeResult:
+        """Apply speaker labels to a saved transcript using its existing time ranges."""
+        self._check_cancel(should_stop)
+        if result.no_speech:
+            return replace(result, diarization_pending=False)
+        if not self._resolve_hf_token(config):
+            raise RuntimeError("Для диаризации нужен токен Hugging Face (Настройки → Диаризация).")
+
+        logger.info("Отдельная диаризация: %s | устройство=%s",
+                    input_path.name, config.device)
+        self._report(on_progress, Step.DIARIZE, 0.0, "Подготовка аудио для диаризации…")
+        timed_segments = {"segments": [
+            {"start": segment.start, "end": segment.end} for segment in result.segments
+        ]}
+        with self._cpu_threads(config.cpu_thread_limit):
+            audio = self._load_audio(input_path, config.cpu_thread_limit, should_stop)
+            self._check_cancel(should_stop)
+            labeled = self._diarize(audio, timed_segments, config, on_progress, should_stop)
+
+        self._check_cancel(should_stop)
+        segments = [
+            replace(segment, speaker=label.get("speaker") or "UNKNOWN")
+            for segment, label in zip(result.segments, labeled["segments"], strict=True)
+        ]
+        if not any(segment.text.strip() and segment.speaker != "UNKNOWN" for segment in segments):
+            raise RuntimeError("Диаризация не нашла спикеров в таймкодах сохранённого текста.")
+        self._report(on_progress, Step.DIARIZE, 1.0, "Разметка спикеров готова")
+        return replace(result, segments=segments, diarization_pending=False)
+
+    def _run(
+        self,
+        input_path: Path,
+        config: TranscribeConfig,
+        on_progress: ProgressCallback,
+        should_stop: CancelCallback,
+    ) -> TranscribeResult:
         t_start = time.time()
         warnings: list[str] = []
 
@@ -286,12 +376,13 @@ class TranscribeEngine:
                     "диаризация=%s", input_path.name, config.model_name,
                     config.device, config.compute_type, config.batch_size,
                     "да" if config.diarize else "нет")
-        logger.info("Память перед обработкой: %s", _mem_line())
+        logger.info("Память перед обработкой: %s", _mem_line(include_gpu=config.device == "cuda"))
 
         self._check_cancel(should_stop)
         t_step = time.time()
         self._report(on_progress, Step.LOAD_AUDIO, 0.0, "Loading audio...")
-        audio = whisperx.load_audio(str(input_path))
+        checkpoint = self._checkpoint_location(input_path, config)
+        audio = self._load_audio(input_path, config.cpu_thread_limit, should_stop)
         duration_audio = len(audio) / 16_000
         self._report(on_progress, Step.LOAD_AUDIO, 1.0,
                      f"Audio loaded ({duration_audio:.0f}s)")
@@ -302,35 +393,48 @@ class TranscribeEngine:
         t_step = time.time()
         self._report(on_progress, Step.TRANSCRIBE, 0.0,
                      f"Transcribing with {config.model_name}...")
-        raw = self._load_checkpoint(input_path, config)
+        raw = self._load_checkpoint(*checkpoint) if checkpoint is not None else None
         if raw is not None:
             logger.info("Найден чекпоинт транскрибации — пропускаю распознавание")
             self._report(on_progress, Step.TRANSCRIBE, 1.0,
                          f"Restored from checkpoint — {len(raw['segments'])} segments")
         else:
-            raw = self._transcribe(audio, config, on_progress, should_stop)
-            self._save_checkpoint(input_path, config, raw)
+            if duration_audio:
+                raw = self._transcribe(audio, config, on_progress, should_stop)
+            else:
+                raw = {"language": config.language, "segments": []}
+            if checkpoint is not None and checkpoint == self._checkpoint_location(input_path, config):
+                self._save_checkpoint(*checkpoint, raw, config.language)
             self._report(on_progress, Step.TRANSCRIBE, 1.0,
                          f"Transcribed — {len(raw['segments'])} segments")
         logger.info("Шаг «транскрибация»: %.1f с, сегментов: %d | память: %s",
-                    time.time() - t_step, len(raw["segments"]), _mem_line())
+                    time.time() - t_step, len(raw["segments"]), _mem_line(include_gpu=config.device == "cuda"))
 
         self._check_cancel(should_stop)
+        if not any(segment["text"].strip() for segment in raw["segments"]):
+            logger.info("Речь не обнаружена — выравнивание и диаризация пропущены")
+            return TranscribeResult(
+                language=raw.get("language") or config.language,
+                duration_audio=duration_audio,
+                duration_processing=time.time() - t_start,
+            )
+
         t_step = time.time()
         self._report(on_progress, Step.ALIGN, 0.0, "Aligning words...")
         aligned = self._align(audio, raw, config)
+        self._check_cancel(should_stop)
         self._report(on_progress, Step.ALIGN, 1.0, "Alignment complete")
         logger.info("Шаг «выравнивание»: %.1f с", time.time() - t_step)
 
         if config.diarize and self._resolve_hf_token(config):
             self._check_cancel(should_stop)
             t_step = time.time()
-            self._report(on_progress, Step.DIARIZE, 0.0, "Diarizing speakers...")
             try:
-                aligned = self._diarize(audio, aligned, config)
-                n_speakers = len({s.get("speaker") for s in aligned["segments"]})
+                aligned = self._diarize(audio, aligned, config, on_progress, should_stop)
+                self._check_cancel(should_stop)
+                n_speakers = len({s["speaker"] for s in aligned["segments"] if s.get("speaker")})
                 self._report(on_progress, Step.DIARIZE, 1.0,
-                             f"Diarization complete — {n_speakers} speaker(s)")
+                             f"Разметка готова · спикеров: {n_speakers}")
                 logger.info("Шаг «диаризация»: %.1f с, спикеров: %d",
                             time.time() - t_step, n_speakers)
             except TranscriptionCancelled:
@@ -349,16 +453,64 @@ class TranscribeEngine:
             logger.warning(msg)
             warnings.append(msg)
 
+        self._check_cancel(should_stop)
         result = self._build_result(aligned, config.language, duration_audio)
         result.warnings = warnings
         result.duration_processing = time.time() - t_start
-        # Whole pipeline succeeded — the checkpoint is no longer needed.
-        self._clear_checkpoint(input_path, config)
         logger.info("Готово за %.1f с | память после: %s",
-                    result.duration_processing, _mem_line())
+                    result.duration_processing, _mem_line(include_gpu=config.device == "cuda"))
         return result
 
     # -- pipeline steps --
+
+    @staticmethod
+    def _load_audio(
+        input_path: Path, cpu_thread_limit: Optional[int], should_stop: CancelCallback = None,
+    ) -> np.ndarray:
+        TranscribeEngine._check_cancel(should_stop)
+        threads = str(cpu_thread_limit or 0)
+        command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", threads]
+        if cpu_thread_limit is not None:
+            command.extend(["-filter_threads", threads])
+        command.extend(["-i", str(input_path), "-vn", "-ac", "1", "-ar", "16000",
+                        "-acodec", "pcm_s16le", "-f", "s16le", "-"])
+        deadline = time.monotonic() + _AUDIO_DECODE_TIMEOUT_SECONDS
+        with (
+            subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process,
+            ThreadPoolExecutor(max_workers=1) as pipe_reader,
+        ):
+            # Drain both pipes once. Repeating communicate() with short timeouts
+            # can copy partial PCM on every poll on some platforms.
+            try:
+                output = pipe_reader.submit(process.communicate)
+                while True:
+                    TranscribeEngine._check_cancel(should_stop)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "Не удалось декодировать аудио: FFmpeg превысил лимит "
+                            f"в {_AUDIO_DECODE_TIMEOUT_SECONDS:g} с."
+                        )
+                    completed, _ = wait([output], timeout=min(remaining, _AUDIO_CANCEL_POLL_SECONDS))
+                    if completed:
+                        break
+                TranscribeEngine._check_cancel(should_stop)
+                stdout, stderr = output.result()
+            except BaseException:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=_AUDIO_TERMINATE_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                raise
+            if process.returncode:
+                details = stderr.decode(errors="replace").strip() or f"код FFmpeg: {process.returncode}"
+                raise RuntimeError(f"Не удалось декодировать аудио: {details}")
+
+        pcm = np.frombuffer(stdout, dtype="<i2").astype(np.float32)
+        pcm /= 32768.0
+        return pcm
 
     def _transcribe(self, audio, config: TranscribeConfig,
                     on_progress: ProgressCallback,
@@ -399,35 +551,124 @@ class TranscribeEngine:
         )
         return result
 
-    def _diarize(self, audio, aligned: dict, config: TranscribeConfig) -> dict:
+    def _diarize(
+        self, audio, aligned: dict, config: TranscribeConfig,
+        on_progress: ProgressCallback = None, should_stop: CancelCallback = None,
+    ) -> dict:
+        self._check_cancel(should_stop)
+        self._report(on_progress, Step.DIARIZE, 0.0, "Подготовка модели диаризации…")
         pipeline = self._load_diarizer(config)
-        diarize_result = pipeline(
-            audio,
-            num_speakers=config.num_speakers,
-            min_speakers=config.min_speakers,
-            max_speakers=config.max_speakers,
+        self._check_cancel(should_stop)
+
+        segmentation_started = time.perf_counter()
+        embeddings_started = None
+        grouping_started = None
+        last_percent = 5
+        self._report(on_progress, Step.DIARIZE, 0.05, "Анализ участков речи…")
+
+        def hook(step, artifact, file=None, total=None, completed=None):
+            nonlocal embeddings_started, grouping_started, last_percent
+            self._check_cancel(should_stop)
+            if step == "speaker_counting":
+                logger.info("Диаризация · анализ участков речи: %.2f с",
+                            time.perf_counter() - segmentation_started)
+            elif step == "embeddings" and embeddings_started is None:
+                embeddings_started = time.perf_counter()
+                self._report(on_progress, Step.DIARIZE, 0.45, "Извлечение признаков голосов…")
+                last_percent = 45
+
+            if step == "embeddings" and total is None and artifact is not None:
+                grouping_started = time.perf_counter()
+                logger.info("Диаризация · извлечение признаков голосов: %.2f с",
+                            grouping_started - embeddings_started)
+                self._report(on_progress, Step.DIARIZE, 0.90, "Группировка голосов…")
+                last_percent = 90
+                self._check_cancel(should_stop)
+
+            if total is None or total <= 0 or completed is None:
+                return
+            if step == "segmentation":
+                start, end = 5, 45
+            elif step == "embeddings":
+                start, end = 45, 90
+            else:
+                return
+            percent = int(start + (end - start) * min(completed / total, 1.0))
+            if percent > last_percent:
+                last_percent = percent
+                self._report_progress(on_progress, Step.DIARIZE, percent / 100)
+
+        # WhisperX's callback collapses progress into one number. The underlying
+        # pyannote hook includes the stage and each batch's completion count.
+        limit = config.cpu_thread_limit
+        blas_limit = threadpool_limits(limits=limit, user_api="blas") if limit is not None else nullcontext()
+        with blas_limit:
+            output = pipeline.model(
+                {"waveform": torch.from_numpy(audio[None, :]), "sample_rate": SAMPLE_RATE},
+                num_speakers=config.num_speakers,
+                min_speakers=config.min_speakers,
+                max_speakers=config.max_speakers,
+                hook=hook,
+            )
+        self._check_cancel(should_stop)
+        if grouping_started is not None:
+            # pyannote's native hook has no clustering-only completion event.
+            logger.info("Диаризация · кластеризация и сборка разметки: %.2f с",
+                        time.perf_counter() - grouping_started)
+
+        self._report(on_progress, Step.DIARIZE, 0.99, "Привязка спикеров к репликам…")
+        timeline = getattr(output, "speaker_diarization", output)
+        turns = pd.DataFrame.from_records(
+            ((turn.start, turn.end, speaker) for turn, _, speaker in timeline.itertracks(yield_label=True)),
+            columns=["start", "end", "speaker"],
         )
-        result = assign_word_speakers(diarize_result, aligned)
-        return result
+        return assign_word_speakers(turns, aligned)
 
     # -- model cache --
 
+    @staticmethod
+    def _whisper_cache_key(config: TranscribeConfig):
+        return (config.model_name, config.device, config.compute_type,
+                config.language, config.cpu_thread_limit)
+
+    @staticmethod
+    def _align_cache_key(config: TranscribeConfig):
+        return config.language, config.device
+
+    @staticmethod
+    def _diarizer_cache_key(config: TranscribeConfig):
+        return config.device, (config.hf_token or "").strip() or None
+
+    def cached_models(self, config: TranscribeConfig) -> frozenset[str]:
+        """Report resident models compatible with the supplied settings."""
+        cached = set()
+        if self._whisper is not None and self._whisper_key == self._whisper_cache_key(config):
+            cached.add("whisper")
+        if self._align_cache is not None and self._align_key == self._align_cache_key(config):
+            cached.add("align")
+        # A token from the environment or on-disk cache is resolved only by the worker.
+        if self._diarizer is not None and self._diarizer_key == self._diarizer_cache_key(config):
+            cached.add("diarize")
+        return frozenset(cached)
+
     def _load_whisper(self, config: TranscribeConfig):
-        key = (config.model_name, config.device, config.compute_type,
-               config.language)
+        limit = config.cpu_thread_limit
+        key = self._whisper_cache_key(config)
         if self._whisper is None or self._whisper_key != key:
             self._release_whisper()
+            options = {"threads": limit} if limit is not None else {}
             self._whisper = whisperx.load_model(
                 config.model_name,
                 device=config.device,
                 compute_type=config.compute_type,
                 language=config.language,
+                **options,
             )
             self._whisper_key = key
         return self._whisper
 
     def _load_align(self, config: TranscribeConfig):
-        key = (config.language, config.device)
+        key = self._align_cache_key(config)
         if self._align_cache is None or self._align_key != key:
             self._release_align()
             self._align_cache = whisperx.load_align_model(
@@ -437,13 +678,17 @@ class TranscribeEngine:
         return self._align_cache
 
     def _load_diarizer(self, config: TranscribeConfig):
-        key = (config.device, config.hf_token)
-        if self._diarizer is None or self._diarizer_key != key:
-            self._release_diarizer()
-            self._diarizer = DiarizationPipeline(
-                token=config.hf_token, device=config.device,
-            )
-            self._diarizer_key = key
+        key = self._diarizer_cache_key(config)
+        if self._diarizer is not None and self._diarizer_key == key:
+            logger.info("Диаризация · повторное использование загруженной модели")
+            return self._diarizer
+
+        started = time.perf_counter()
+        self._release_diarizer()
+        device, token = key
+        self._diarizer = DiarizationPipeline(token=token, device=device)
+        self._diarizer_key = key
+        logger.info("Диаризация · загрузка модели: %.2f с", time.perf_counter() - started)
         return self._diarizer
 
     def unload(self):
@@ -471,48 +716,52 @@ class TranscribeEngine:
     # -- checkpoints (resume the expensive transcription step) --
 
     @staticmethod
-    def _checkpoint_path(input_path: Path, config: TranscribeConfig) -> Path:
+    def _checkpoint_location(input_path: Path, config: TranscribeConfig) -> tuple[Path, int] | None:
         try:
             st = input_path.stat()
             sig = f"{input_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|" \
                   f"{config.model_name}|{config.language}"
         except OSError:
-            sig = f"{input_path}|{config.model_name}|{config.language}"
+            return None
+        # Retain the on-disk name so existing checkpoints can still be read.
         digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:16]
-        return CHECKPOINT_DIR / f"{input_path.stem}.{digest}.json"
+        return CHECKPOINT_DIR / f"{input_path.stem}.{digest}.json", st.st_mtime_ns
 
-    def _save_checkpoint(self, input_path: Path, config: TranscribeConfig,
-                         raw: dict):
+    def _save_checkpoint(self, path: Path, source_mtime_ns: int, raw: dict, default_language: str):
         try:
             CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
             payload = {
                 "segments": raw.get("segments", []),
-                "language": raw.get("language", config.language),
+                "language": raw.get("language", default_language),
+                "source_mtime_ns": source_mtime_ns,
             }
-            self._checkpoint_path(input_path, config).write_text(
+            path.write_text(
                 json.dumps(payload, ensure_ascii=False), encoding="utf-8"
             )
         except Exception as exc:
             logger.debug("Не удалось сохранить чекпоинт: %s", exc)
 
-    def _load_checkpoint(self, input_path: Path,
-                         config: TranscribeConfig) -> Optional[dict]:
-        path = self._checkpoint_path(input_path, config)
-        if not path.exists():
-            return None
+    def _load_checkpoint(self, path: Path, source_mtime_ns: int) -> Optional[dict]:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("segments"):
-                return data
-        except Exception as exc:
+            if isinstance(data, dict):
+                snapshot_mtime = data.get("source_mtime_ns")
+                if snapshot_mtime is None:
+                    if path.stat().st_mtime_ns < source_mtime_ns:
+                        return None
+                elif snapshot_mtime != source_mtime_ns:
+                    return None
+                segments = data.get("segments")
+                if isinstance(segments, list) and all(
+                    isinstance(segment, dict) and isinstance(segment.get("text"), str)
+                    for segment in segments
+                ):
+                    return data
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
             logger.debug("Чекпоинт повреждён, игнорирую: %s", exc)
         return None
-
-    def _clear_checkpoint(self, input_path: Path, config: TranscribeConfig):
-        try:
-            self._checkpoint_path(input_path, config).unlink(missing_ok=True)
-        except Exception:
-            pass
 
     # -- helpers --
 
@@ -556,7 +805,7 @@ class TranscribeEngine:
     @staticmethod
     def _free_vram():
         gc.collect()
-        if torch.cuda.is_available():
+        if torch.cuda.is_initialized():
             torch.cuda.empty_cache()
 
     @staticmethod
