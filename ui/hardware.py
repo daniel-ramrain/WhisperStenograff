@@ -327,13 +327,25 @@ def fit_batch_size(cfg: dict, mem: MemoryInfo, *, longest_seconds: float = 0.0,
     if unknown_files or not math.isfinite(longest_seconds) or longest_seconds < 0:
         return None
     maximum = max(1, int(cfg.get("batch_size", 4)))
-    minimum = 1 if cfg.get("auto_batch") and not cfg.get("diarize_only") else maximum
-    for batch in range(maximum, minimum - 1, -1):
-        rec = assess_config({**cfg, "batch_size": batch}, mem, longest_seconds=longest_seconds,
-                            unknown_files=unknown_files, resident_models=resident_models, suggest=False)
-        if rec.fits:
-            return batch
-    return None
+
+    def fits(batch: int) -> bool:
+        return assess_config({**cfg, "batch_size": batch}, mem, longest_seconds=longest_seconds,
+                             resident_models=resident_models, suggest=False).fits
+
+    if fits(maximum):
+        return maximum
+    if maximum == 1 or not cfg.get("auto_batch") or cfg.get("diarize_only") or not fits(1):
+        return None
+    # Each extra batch unit increases the model budget monotonically. Once the
+    # two bounds are known we can find the largest fitting size in logarithmic time.
+    low, high = 1, maximum
+    while high - low > 1:
+        middle = (low + high) // 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle
+    return low
 
 
 @dataclass(frozen=True)

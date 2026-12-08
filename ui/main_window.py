@@ -17,7 +17,8 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
     QPushButton, QMessageBox, QLabel, QCheckBox, QFrame,
-    QSplitter, QFileDialog, QSizePolicy, QStackedWidget,
+    QMenu, QToolButton, QProgressDialog,
+    QSplitter, QFileDialog, QSizePolicy, QStackedWidget, QTextEdit,
 )
 
 from transcribe import TranscribeConfig, TranscribeResult, TranscribeEngine, overall_progress
@@ -54,6 +55,7 @@ _MEMORY_RESUME_INTERVAL_MS = 2500
 _MEMORY_RESUME_SAMPLES = 3
 _MAX_MEMORY_FAILURES_PER_PASS = 2
 _MIN_MEMORY_RECOVERY_GB = 0.25
+_GPU_PROBE_WAIT = "Ожидаю связи с видеокартой для проверки памяти"
 _FINISHED_STATUSES = (FileStatus.DONE, FileStatus.TEXT_READY, FileStatus.NO_SPEECH)
 _RETRY_STATUSES = (FileStatus.ERROR, FileStatus.DEFERRED)
 _SPLITTER_STYLE = (
@@ -129,7 +131,8 @@ class MainWindow(QMainWindow):
         self._resume_first_path: Path | None = None
         self._low_ram_samples = 0
         self._memory_deferrals: dict[Path, int] = {}
-        self._oom_baselines: dict[Path, tuple[float | None, float | None]] = {}
+        self._oom_baselines: dict[Path, dict[str, float | None]] = {}
+        self._last_running_memory = None
         self._memory_resume_candidate: Path | None = None
         self._memory_resume_samples = 0
         self._preflight_wait_requested = False
@@ -594,7 +597,7 @@ class MainWindow(QMainWindow):
         self._params_btn = QPushButton("Параметры записи")
         self._params_btn.setCheckable(True)
         self._params_btn.clicked.connect(self._update_record_actions)
-        self._note_btn = QPushButton("Примечание")
+        self._note_btn = QPushButton("Добавить примечание")
         self._note_btn.clicked.connect(self._open_recording_note)
         self._record_caption = QLabel("Расшифровка")
         self._record_caption.setObjectName("heading")
@@ -603,12 +606,6 @@ class MainWindow(QMainWindow):
         for button in (self._params_btn, self._note_btn):
             actions.addWidget(button)
         layout.addLayout(actions)
-        self._record_detail = QLabel()
-        self._record_detail.setTextFormat(Qt.TextFormat.PlainText)
-        self._record_detail.setWordWrap(True)
-        self._record_detail.hide()
-        layout.addWidget(self._record_detail)
-
         self._result_editor = ResultEditor()
         self._audio = AudioPlayer()
         self._record_stack = QStackedWidget()
@@ -627,8 +624,33 @@ class MainWindow(QMainWindow):
             self._media_splitter.setSizes([560, 320])
             self._media_splitter.setStyleSheet(_SPLITTER_STYLE)
             self._record_stack.addWidget(self._media_splitter)
+            note_layout = self._audio.layout()
         else:
-            self._record_stack.addWidget(self._result_editor)
+            editor_page = QWidget()
+            note_layout = QVBoxLayout(editor_page)
+            note_layout.setContentsMargins(0, 0, 0, 0)
+            note_layout.addWidget(self._result_editor, stretch=1)
+            self._record_stack.addWidget(editor_page)
+
+        self._note_preview = QWidget()
+        preview_layout = QVBoxLayout(self._note_preview)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.setSpacing(2)
+        note_label = QLabel("Примечание к записи")
+        note_label.setObjectName("subtext")
+        preview_layout.addWidget(note_label)
+        self._record_detail = QTextEdit()
+        self._record_detail.setReadOnly(True)
+        self._record_detail.setAcceptRichText(False)
+        self._record_detail.setFrameShape(QFrame.Shape.NoFrame)
+        self._record_detail.setAccessibleName(note_label.text())
+        self._record_detail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._record_detail.document().setDocumentMargin(0)
+        self._record_detail.document().documentLayout().documentSizeChanged.connect(self._fit_note_preview)
+        self._shown_note = (None, "")
+        preview_layout.addWidget(self._record_detail)
+        self._note_preview.hide()
+        note_layout.addWidget(self._note_preview)
 
         self._issue_panel = QueueIssuePanel()
         self._issue_panel.settings_requested.connect(lambda: self._open_intake(self._open_path))
@@ -697,7 +719,7 @@ class MainWindow(QMainWindow):
             formats.addWidget(cb)
 
         self._include_note = QCheckBox("Включить примечание")
-        self._include_note.setToolTip("Добавить примечание к файлу в TXT, DOCX и JSON")
+        self._include_note.setToolTip("Добавить примечание каждой экспортируемой записи в её TXT, DOCX и JSON")
         formats.addWidget(self._include_note)
         formats.addStretch(1)
         layout.addStretch(1)
@@ -720,10 +742,22 @@ class MainWindow(QMainWindow):
         self._save_result_btn.clicked.connect(self._on_save_result)
         layout.addWidget(self._save_result_btn)
 
-        self._export_all_btn = QPushButton("Экспортировать")
+        self._editor_exportable = False
+        self._batch_export = None
+        self._batch_timer = QTimer(self)
+        self._batch_timer.setInterval(1)
+        self._batch_timer.timeout.connect(self._advance_batch_export)
+        self._export_all_btn = QToolButton()
+        self._export_all_btn.setText("Экспортировать")
         self._export_all_btn.setObjectName("exportBtn")
+        self._export_all_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._export_all_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        menu = QMenu(self._export_all_btn)
+        self._export_current_action = menu.addAction("Экспортировать открытую запись", self._on_export_all)
+        self._export_ready_action = menu.addAction("Экспортировать все готовые", self._on_export_ready)
+        self._export_all_btn.setMenu(menu)
         self._export_all_btn.setEnabled(False)
-        self._export_all_btn.clicked.connect(self._on_export_all)
+        self._export_all_btn.clicked.connect(self._export_default)
         layout.addWidget(self._export_all_btn)
 
         # A long export path must wrap instead of setting the workspace's minimum width.
@@ -875,6 +909,10 @@ class MainWindow(QMainWindow):
             self._open_intake(self._open_path)
             self._intake.focus_note()
 
+    def _fit_note_preview(self, document_size):
+        line_height = self._record_detail.fontMetrics().lineSpacing()
+        self._record_detail.setFixedHeight(min(document_size.toSize().height() + 1, 4 * line_height + 1))
+
     def _on_open_versions(self):
         path = self._open_path
         entry = self._queue_entries.get(path)
@@ -906,7 +944,10 @@ class MainWindow(QMainWindow):
             self._record_caption.setText("Расшифровка")
         self._record_stack.setCurrentIndex(2 if show_options else 1 if issue else 0)
         editor_visible = not issue and not show_options
-        self._export_bar.setVisible(editor_visible)
+        ready_count = self._update_export_controls()
+        self._export_bar.setVisible(editor_visible or bool(ready_count))
+        self._copy_btn.setVisible(editor_visible)
+        self._save_result_btn.setVisible(editor_visible)
         self._one_speaker_btn.setVisible(editor_visible)
         self._rediarize_btn.setVisible(editor_visible)
         try:
@@ -936,9 +977,12 @@ class MainWindow(QMainWindow):
                 detail = self._metadata_for(path).user_note
             except (OSError, ValueError):
                 detail = "Не удалось прочитать карточку записи."
-        self._record_detail.setText(detail)
-        self._record_detail.setVisible(bool(detail))
-        self._include_note.setEnabled(entry is not None)
+        if self._shown_note != (path, detail):
+            self._shown_note = (path, detail)
+            self._record_detail.setPlainText(detail)
+            self._note_preview.setVisible(bool(detail))
+            self._note_btn.setText("Изменить примечание" if detail else "Добавить примечание")
+        self._include_note.setEnabled(entry is not None or bool(ready_count))
 
     def _edit_record_options(self, changes: dict):
         path = self._open_path
@@ -1053,8 +1097,8 @@ class MainWindow(QMainWindow):
         self._rediarize_btn.setEnabled(enabled)
         self._one_speaker_btn.setEnabled(enabled)
 
-    def _build_config(self, path: Path | None = None) -> TranscribeConfig:
-        cfg = self._effective_settings(path)
+    def _build_config(self, path: Path | None = None, *, settings: dict | None = None) -> TranscribeConfig:
+        cfg = self._effective_settings(path) if settings is None else settings
         entry = self._queue_entries.get(path)
         cpu = cfg.get("background_cpu") or cfg["device"] == "cpu"
         return TranscribeConfig(
@@ -1189,13 +1233,19 @@ class MainWindow(QMainWindow):
         errors = []
         admitted = None
         readings = {}
+        previous_settings = None
         for index in sorted(indices, key=lambda i: self._needs_speaker_pass(files[i])):
             path = files[index]
             auto_job = self._needs_speaker_pass(path)
             speakers_only = diarize_only or auto_job
             try:
                 settings = self._effective_settings(path)
-                config = self._build_config(path)
+                # Most recordings inherit the same profile. This config is only
+                # used for estimating memory; _start_file builds the file's own
+                # config (including its recognition attempt) at dispatch.
+                if settings != previous_settings:
+                    config = self._build_config(path, settings=settings)
+                    previous_settings = settings
             except (OSError, ValueError) as exc:
                 reason = f"Невозможно прочитать параметры записи: {exc}"
                 if auto_job and not diarize_only:
@@ -1215,6 +1265,12 @@ class MainWindow(QMainWindow):
                 readings[gpu] = get_memory_info(include_gpu=gpu)
             mem = readings[gpu]
             if gpu and not mem.cuda_available:
+                # The driver may temporarily stop responding under pressure.
+                # A failed poll must not convert the whole waiting GPU queue to errors.
+                if self._memory_resume_timer.isActive():
+                    self._file_estimates.pop(path, None)
+                    deferred.append((index, _GPU_PROBE_WAIT))
+                    continue
                 reason = "Видеокарта CUDA недоступна. Выберите процессор в параметрах записи."
                 if auto_job and not diarize_only:
                     self._skip_auto_speakers(index, reason)
@@ -1223,7 +1279,7 @@ class MainWindow(QMainWindow):
                 else:
                     errors.append((index, reason))
                 continue
-            plan, unknown = self._plan_file(index, config, settings, mem, speakers_only)
+            plan, unknown = self._plan_file(index, path, config, settings, mem, speakers_only)
             rec = plan.estimate
             self._text_first.discard(path)
             if plan.batch is not None:
@@ -1245,8 +1301,7 @@ class MainWindow(QMainWindow):
             return None, deferred
         return admitted, deferred
 
-    def _plan_file(self, index, config, settings, memory, speakers_only):
-        path = self._file_queue.files[index]
+    def _plan_file(self, index, path, config, settings, memory, speakers_only):
         cfg = self._memory_config(config, diarize_only=speakers_only)
         cfg["auto_batch"] = settings.get("auto_batch", settings.get("retry_smaller_batch", False))
         cfg["defer_speakers_on_memory"] = settings.get("defer_speakers_on_memory", True)
@@ -1310,6 +1365,7 @@ class MainWindow(QMainWindow):
         self._active_path = path
         self._active_index = self._file_queue.files.index(path)
         self._active_source = queue_state.file_fingerprint(path)
+        self._last_running_memory = None
         self._deferred_active_path = None
         self._low_ram_samples = 0
         self._worker = TranscribeWorker(self)
@@ -1483,8 +1539,14 @@ class MainWindow(QMainWindow):
         log_ui_action("queue.retry", count=len(indices), queue_size=len(self._file_queue.files))
         if self._worker is not None or self._queue_paused:
             files = self._file_queue.files
-            indices = [i for i in indices if files[i] != self._active_path and self._file_queue.statuses[i] in
-                       (*_RETRY_STATUSES, FileStatus.PENDING)]
+            statuses = self._file_queue.statuses
+            waiting = set(self._memory_resume_indices()) if self._memory_resume_timer.isActive() else set()
+            indices = [i for i in indices if i not in waiting and files[i] != self._active_path
+                       and statuses[i] in (*_RETRY_STATUSES, FileStatus.PENDING)]
+            if not indices:
+                self._toast("Выбранные записи уже ожидают автоматического продолжения" if waiting else
+                            "Нет записей для добавления в очередь")
+                return
             for i in indices:
                 path = files[i]
                 entry = self._queue_entries[path]
@@ -1544,6 +1606,7 @@ class MainWindow(QMainWindow):
             return
         active = self._active_config
         mem = get_memory_info(include_gpu=active is not None and active.device == "cuda")
+        self._last_running_memory = mem
         if active is not None:
             self._display_memory(active, mem)
         reserve = ram_reserve_gb(mem.ram_total_gb)
@@ -1596,31 +1659,37 @@ class MainWindow(QMainWindow):
         files = self._file_queue.files
         if not any(files[i] in self._oom_baselines for i in indices):
             return indices
-        gpu = any(self._oom_baselines.get(files[i], (None, None))[1] is not None
+        gpu = any("видеопамяти" in self._oom_baselines.get(files[i], {})
                   or self._file_estimates.get(files[i], (None, None, {}))[2].get("device") == "cuda"
                   for i in indices)
         mem = get_memory_info(include_gpu=gpu)
+        free = {"ОЗУ": mem.ram_free_gb, "видеопамяти": mem.vram_free_gb}
         ready = []
         for i in indices:
             floor = self._oom_baselines.get(files[i])
-            if floor is None or any(
-                baseline is not None and free is not None and free - baseline >= _MIN_MEMORY_RECOVERY_GB
-                for baseline, free in zip(floor, (mem.ram_free_gb, mem.vram_free_gb))
-            ):
+            if floor is None:
+                ready.append(i)
+                continue
+            for label, baseline in floor.items():
+                if baseline is None:
+                    # The sensor may fail exactly when allocation fails. The
+                    # first valid post-failure reading establishes the floor.
+                    floor[label] = free[label]
+            if any(base is not None and free[label] is not None and free[label] - base >= _MIN_MEMORY_RECOVERY_GB
+                   for label, base in floor.items()):
                 ready.append(i)
             else:
                 # The recovery margin can block admission even when the estimate fits.
                 # Refresh the visible budget with the same sample as the recovery guard.
                 path = files[i]
                 try:
-                    self._plan_file(i, self._build_config(path), self._effective_settings(path),
-                                    mem, self._needs_speaker_pass(path))
+                    settings = self._effective_settings(path)
+                    self._plan_file(i, path, self._build_config(path, settings=settings), settings, mem,
+                                    self._needs_speaker_pass(path))
                     profile = self._file_estimates[path][2]
                     profile["_retry_margin"] = [
-                        (label, max(0.0, baseline + _MIN_MEMORY_RECOVERY_GB - free))
-                        for label, baseline, free in zip(
-                            ("ОЗУ", "видеопамяти"), floor, (mem.ram_free_gb, mem.vram_free_gb))
-                        if baseline is not None and free is not None
+                        (label, max(0.0, base + _MIN_MEMORY_RECOVERY_GB - free[label]))
+                        for label, base in floor.items() if base is not None and free[label] is not None
                     ]
                 except (OSError, ValueError) as exc:
                     logger.debug("Не удалось обновить оценку %s: %s", path.name, exc)
@@ -1658,12 +1727,23 @@ class MainWindow(QMainWindow):
             return
         recovered = self._memory_recovered_indices(indices)
         if not recovered:
+            self._unload_engine()
             self._memory_resume_candidate = None
             self._memory_resume_samples = 0
             self._show_memory_wait("После ошибки ждём освобождения памяти · можно повторить вручную", indices)
             return
+        if self._memory_resume_candidate is not None:
+            files = self._file_queue.files
+            # Keep checking the same eligible recording even if free memory
+            # oscillates around the threshold of an earlier, larger recording.
+            recovered.sort(key=lambda i: files[i] != self._memory_resume_candidate)
         index, deferred = self._memory_candidate(recovered)
         if index is None:
+            # We can arrive here straight after the last runnable file with
+            # only previously deferred items left. Release warm models promptly
+            # once no work fits; the next poll takes a fresh cold measurement.
+            if deferred:
+                self._unload_engine()
             self._memory_resume_candidate = None
             self._memory_resume_samples = 0
             probes_running = getattr(self._file_queue, "duration_probes_running", None)
@@ -1671,6 +1751,8 @@ class MainWindow(QMainWindow):
                 self._cancel_memory_resume("Длительность не определена. Продолжите вручную")
                 return
             reason = "Ожидаю запас памяти" if deferred else "Ожидаю измерения длительности"
+            if deferred and all(detail == _GPU_PROBE_WAIT for _, detail in deferred):
+                reason = _GPU_PROBE_WAIT
             self._show_memory_wait(reason, recovered)
             return
         path = self._file_queue.files[index]
@@ -1931,7 +2013,8 @@ class MainWindow(QMainWindow):
             result, source_path=path, dirty=path in self._dirty_paths,
             cell=self._editor_cells.get(path),
         )
-        self._export_all_btn.setEnabled(True)
+        self._editor_exportable = True
+        self._update_export_controls()
         self._save_result_btn.setEnabled(path in self._dirty_paths or self._queue_entries[path].completion is None)
         self._copy_btn.setEnabled(not result.no_speech)
 
@@ -1939,7 +2022,8 @@ class MainWindow(QMainWindow):
         self._result_editor.set_preview(False)
         filename = self._open_path.name if self._open_path else ""
         self._result_editor.set_file_status(filename, status)
-        self._export_all_btn.setEnabled(False)
+        self._editor_exportable = False
+        self._update_export_controls()
         self._save_result_btn.setEnabled(False)
         self._copy_btn.setEnabled(False)
 
@@ -2097,9 +2181,16 @@ class MainWindow(QMainWindow):
                     gpu = self._active_config is not None and self._active_config.device == "cuda"
                     mem = get_memory_info(include_gpu=gpu)
                     memory = reason.casefold()
-                    ram = None if gpu and "видеопамяти" in memory else mem.ram_free_gb
-                    vram = mem.vram_free_gb if gpu and "озу" not in memory and "оперативной памяти" not in memory else None
-                    self._oom_baselines[path] = (ram, vram)
+                    baseline = {}
+                    ram_error = "озу" in memory or "оперативной памяти" in memory
+                    vram_error = "видеопамяти" in memory
+                    if not gpu or ram_error or not vram_error:
+                        baseline["ОЗУ"] = (mem.ram_free_gb if mem.ram_free_gb is not None else
+                                           getattr(self._last_running_memory, "ram_free_gb", None))
+                    if gpu and (vram_error or not ram_error):
+                        baseline["видеопамяти"] = (mem.vram_free_gb if mem.vram_free_gb is not None else
+                                                   getattr(self._last_running_memory, "vram_free_gb", None))
+                    self._oom_baselines[path] = baseline
                     if self._needs_speaker_pass(path) and self._memory_deferrals[path] >= _MAX_MEMORY_FAILURES_PER_PASS:
                         self._skip_auto_speakers(self._active_index, f"{reason} Можно продолжить разметку вручную.")
                     logger.info("После освобождения моделей: %s. Автоповтор ждёт прироста %.2f ГБ.",
@@ -2332,6 +2423,29 @@ class MainWindow(QMainWindow):
         self._idle_timer.start(_IDLE_UNLOAD_MS)
 
     # ---------------------------------------------------------------- export
+    def _ready_export_paths(self):
+        return {path: entry.completion.source for path, entry in self._queue_entries.items()
+                if entry.completion and not entry.recognition_attempt}
+
+    def _update_export_controls(self):
+        ready = len(self._ready_export_paths())
+        current = self._editor_exportable and self._record_stack.currentIndex() == 0
+        available = self._batch_export is None
+        self._export_current_action.setEnabled(available and current)
+        self._export_ready_action.setText(f"Экспортировать все готовые ({ready})")
+        self._export_ready_action.setEnabled(available and bool(ready))
+        self._export_all_btn.setEnabled(available and (current or bool(ready)))
+        self._export_all_btn.setText("Экспортировать" if current or not ready else f"Экспортировать готовые ({ready})")
+        self._export_all_btn.setToolTip("Экспортировать открытую запись. В меню доступны все готовые."
+                                        if current else "Экспортировать готовые результаты очереди")
+        return ready
+
+    def _export_default(self):
+        if self._export_current_action.isEnabled():
+            self._on_export_all()
+        elif self._export_ready_action.isEnabled():
+            self._on_export_ready()
+
     def _selected_formats(self) -> list[str]:
         return [fmt for fmt, cb in self._format_checks.items() if cb.isChecked()]
 
@@ -2390,6 +2504,26 @@ class MainWindow(QMainWindow):
         self._record_saved_result(index, path, completion, preserve_attempt=True)
         self._toast("Правки сохранены в редакторе")
 
+    def _export_recording(self, path, result, output_dir, formats, include_note, *, partial=False):
+        stem = self._output_stem(path, output_dir, partial=partial)
+        completion = self._queue_entries[path].completion
+        canonical = None
+        if completion is not None:
+            canonical = queue_state.saved_result_path(path, completion.source)
+            if completion.json_path != canonical and completion.has_current_transcript(path):
+                # Legacy installations may keep the only clean copy in the export directory.
+                original = load_json_result(completion.json_path)
+                original, canonical = self._store_editor_result(path, completion.source, original)
+                receipt = queue_state.record_completion(path, completion.source, {"json": canonical},
+                                                        no_speech=original.no_speech)
+                if not self._record_saved_result(self._file_queue.files.index(path), path, receipt,
+                                                 preserve_attempt=True):
+                    raise OSError("Не удалось сохранить очередь перед экспортом.")
+            elif completion.json_path != canonical:
+                canonical = completion.json_path
+        note = self._metadata_for(path).user_note if include_note else None
+        self._export_formats(result, path, output_dir, stem, formats, canonical=canonical, note=note)
+
     def _on_export_all(self):
         self._result_editor.flush_edit()
         result = self._result_editor.get_edited_result()
@@ -2405,30 +2539,10 @@ class MainWindow(QMainWindow):
         cfg = _load_config()
         output_dir = Path(cfg.get("output_dir", str(DEFAULTS["output_dir"]))).resolve()
         partial = self._preview is not None and self._preview[0] == path and path not in self._current_results
-        stem = self._output_stem(path, output_dir, partial=partial)
-        completion = self._queue_entries[path].completion
-        logger.info("Экспорт «%s»: форматы=%s -> %s", stem, ", ".join(formats), output_dir)
+        logger.info("Экспорт «%s»: форматы=%s -> %s", path.name, ", ".join(formats), output_dir)
 
         try:
-            canonical = None
-            if completion is not None:
-                canonical = queue_state.saved_result_path(path, completion.source)
-                if completion.json_path != canonical and completion.has_current_transcript(path):
-                    # Preserve the last saved result from an older installation before
-                    # exporting a draft or note over any of its portable files.
-                    original = load_json_result(completion.json_path)
-                    original, canonical = self._store_editor_result(path, completion.source, original)
-                    current = queue_state.record_completion(
-                        path, completion.source, {"json": canonical}, no_speech=original.no_speech,
-                    )
-                    if not self._record_saved_result(self._active_result_index, path, current):
-                        raise OSError("Не удалось сохранить очередь перед экспортом.")
-                elif completion.json_path != canonical:
-                    # The recording is offline or was replaced. Preserve its old
-                    # result in case the user later locates the original media.
-                    canonical = completion.json_path
-            note = self._metadata_for(path).user_note if self._include_note.isChecked() else None
-            self._export_formats(result, path, output_dir, stem, formats, canonical=canonical, note=note)
+            self._export_recording(path, result, output_dir, formats, self._include_note.isChecked(), partial=partial)
             if not partial:
                 self._current_results[path] = result
             self._success_toast.show_message(
@@ -2439,6 +2553,87 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(4000, lambda: self._export_status.setText(""))
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка экспорта", str(exc))
+
+    def _on_export_ready(self):
+        if self._batch_export is not None:
+            return
+        records = self._ready_export_paths()
+        formats = self._selected_formats()
+        if not records or not formats:
+            self._toast("Выберите хотя бы один формат" if not formats else "В очереди пока нет готовых результатов")
+            return
+        output_dir = Path(_load_config().get("output_dir") or DEFAULTS["output_dir"]).resolve()
+        self._batch_export = self._export_ready_records(records, output_dir, formats, self._include_note.isChecked())
+        self._update_export_controls()
+        log_ui_action("export.ready", scope="queue", count=len(records))
+        self._batch_timer.start()
+
+    def _advance_batch_export(self):
+        # Back off between files so worker signals, memory checks and edits can be handled.
+        if self._batch_export is None:
+            return
+        try:
+            if next(self._batch_export, False):
+                return
+        except Exception as exc:
+            logger.exception("Пакетный экспорт прерван")
+            self.statusBar().showMessage(f"Экспорт прерван: {exc}", 10000)
+        self._batch_timer.stop()
+        self._batch_export = None
+        self._update_export_controls()
+
+    def _read_ready_result(self, path, stamp):
+        entry = self._queue_entries.get(path)
+        if not entry or not entry.completion or entry.completion.source != stamp or entry.recognition_attempt:
+            raise ValueError("Запись изменилась в очереди.")
+        observed = queue_state.file_fingerprint(path)
+        if observed is not None and observed != stamp:
+            raise ValueError("Исходный файл изменился.")
+        if self._open_path == path:
+            self._remember_open_result()
+        if path in self._dirty_paths and self._result_sources.get(path) == stamp:
+            return self._current_results[path]
+        receipt_path, receipt_stamp = entry.completion.outputs["json"]
+        if queue_state.file_fingerprint(receipt_path) != receipt_stamp:
+            raise ValueError("Сохранённая расшифровка изменилась или недоступна.")
+        saved = queue_state.existing_saved_result_path(path, stamp)
+        return load_json_result(saved if saved.is_file() else receipt_path)
+
+    def _export_ready_records(self, records, output_dir, formats, include_note):
+        total = len(records)
+        progress = QProgressDialog("", "Остановить экспорт", 0, total, self)
+        progress.setWindowTitle("Экспорт готовых записей")
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(700)
+        progress.setValue(0)
+        done = errors = 0
+        try:
+            for i, (path, stamp) in enumerate(records.items(), 1):
+                if progress.wasCanceled():
+                    break
+                progress.setLabelText(f"Запись {i} из {total} · {path.name}")
+                try:
+                    self._export_recording(path, self._read_ready_result(path, stamp),
+                                           output_dir, formats, include_note)
+                except Exception as exc:
+                    errors += 1
+                    logger.warning("Ошибка экспорта «%s»: %s", path.name, exc)
+                else:
+                    done += 1
+                progress.setValue(i)
+                yield True
+            summary = f"Экспортировано записей: {done} из {total}"
+            if progress.wasCanceled():
+                summary += " · экспорт остановлен"
+            if errors:
+                summary += f" · ошибок: {errors}. Подробности в журнале."
+            self._export_status.setText(f"{summary}\n{output_dir}")
+            self.statusBar().showMessage(summary, 10000)
+            logger.info("%s", summary)
+        finally:
+            progress.hide()
+            progress.deleteLater()
 
     def _on_copy(self):
         text = self._result_editor.as_plain_text()
@@ -2578,6 +2773,10 @@ class MainWindow(QMainWindow):
         self._stop_memory_resume()
         self._idle_timer.stop()
         self._save_splitter_state()
+        if self._batch_export is not None:
+            self._batch_timer.stop()
+            self._batch_export.close()
+            self._batch_export = None
         logging.getLogger().removeHandler(self._gui_log_handler)
         self._audio.stop()
         self._unload_engine()

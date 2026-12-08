@@ -119,7 +119,7 @@ def main():
     install_action_logging(app)
     install_qt_message_handler()
     app.setApplicationName("WhisperStenograff")
-    app.setApplicationVersion("1.5.0")
+    app.setApplicationVersion("1.5.1")
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_THEME)
     if APP_ICON.exists():

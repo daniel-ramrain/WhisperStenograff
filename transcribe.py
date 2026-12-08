@@ -102,7 +102,29 @@ def _mem_line(*, include_gpu: bool = True) -> str:
         ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
         avail = m.ullAvailPhys / 1e9
         total = m.ullTotalPhys / 1e9
-        parts.append(f"RAM {total - avail:.1f}/{total:.1f} ГБ занято")
+        parts.append(f"ОЗУ системы {total - avail:.1f}/{total:.1f} ГБ занято")
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            from ctypes import wintypes
+
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+            counters = _ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            if not ctypes.windll.psapi.GetProcessMemoryInfo(wintypes.HANDLE(-1), ctypes.byref(counters), counters.cb):
+                raise ctypes.WinError()
+            rss = counters.WorkingSetSize
+        else:
+            import psutil
+            rss = psutil.Process().memory_info().rss
+        parts.append(f"ОЗУ процесса {rss / 1e9:.2f} ГБ")
     except Exception:
         pass
     return " | ".join(parts) if parts else "n/d"
@@ -775,12 +797,26 @@ class TranscribeEngine:
 
         Call this once after a whole batch of files has been processed.
         """
+        torch = sys.modules.get("torch")
+        gpu = torch is not None and torch.cuda.is_initialized()
+        before = _mem_line(include_gpu=gpu)
         self._release_whisper()
         self._release_align()
         self._release_diarizer()
         self._free_vram()
+        logger.info("Выгрузка моделей · до: %s · после: %s", before, _mem_line(include_gpu=gpu))
 
     def _release_whisper(self):
+        # WhisperX -> faster-whisper -> CTranslate2. Its allocator has its
+        # own cache, independent of torch.cuda.empty_cache().
+        wrapped = getattr(self._whisper, "model", None)
+        backend = getattr(wrapped, "model", None)
+        unload = getattr(backend, "unload_model", None)
+        if callable(unload):
+            try:
+                unload(to_cpu=False)
+            except Exception:
+                logger.warning("Не удалось явно выгрузить Whisper из CTranslate2", exc_info=True)
         self._whisper = None
         self._whisper_key = None
 

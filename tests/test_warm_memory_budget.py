@@ -1,6 +1,8 @@
 """A warm engine still needs headroom for the next file."""
 
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -10,6 +12,26 @@ from ui.hardware import MemoryInfo, assess_config, ram_reserve_gb
 CPU = {"device": "cpu", "model": "large-v3", "compute_type": "int8",
        "batch_size": 1, "diarize": False}
 WARM = frozenset({"whisper", "align"})
+
+
+@pytest.mark.parametrize("unload_error", [None, RuntimeError("native backend unavailable")])
+def test_unloading_releases_native_whisper_without_copy_to_cpu(monkeypatch, unload_error):
+    from transcribe import TranscribeEngine
+
+    native = Mock()
+    native.unload_model.side_effect = unload_error
+    engine = TranscribeEngine()
+    engine._whisper = SimpleNamespace(model=SimpleNamespace(model=native))
+    engine._align_cache = object()
+    engine._diarizer = object()
+    release_cache = Mock()
+    monkeypatch.setattr(engine, "_free_vram", release_cache)
+
+    engine.unload()
+
+    native.unload_model.assert_called_once_with(to_cpu=False)
+    release_cache.assert_called_once_with()
+    assert engine._whisper is None and engine._align_cache is None and engine._diarizer is None
 
 
 def test_cpu_warm_weights_leave_batch_audio_and_reserve():

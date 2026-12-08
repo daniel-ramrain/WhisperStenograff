@@ -56,13 +56,24 @@ QPushButton#startBtn:disabled {
     background-color: #45475a;
     color: #6c7086;
 }
-QPushButton#exportBtn {
+QToolButton#exportBtn {
     background-color: #89b4fa;
     color: #1e1e2e;
     font-weight: bold;
+    border: 0;
+    border-radius: 6px;
+    padding: 8px 26px 8px 14px;
 }
-QPushButton#exportBtn:hover {
+QToolButton#exportBtn::menu-button {
+    width: 20px;
+    border-left: 1px solid #6c8cbd;
+}
+QToolButton#exportBtn:hover {
     background-color: #74c7ec;
+}
+QToolButton#exportBtn:disabled {
+    background-color: #313244;
+    color: #6c7086;
 }
 
 /* Cancel is a neutral, non-alarming action (not the bright red it used to be). */
