@@ -9,12 +9,13 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QBoxLayout, QButtonGroup, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider,
     QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 from ui import hardware
+from ui.progress_card import MemoryGauge
 from ui.recording_metadata import recordings_dir
 from ui.settings_controls import SpeakerCountField, WheelSafeComboBox, WheelSafeSpinBox
 from ui.settings_dialog import DEFAULTS, MODEL_CHOICES, load_language, normalize_cpu_threads
@@ -22,6 +23,8 @@ from ui.settings_dialog import DEFAULTS, MODEL_CHOICES, load_language, normalize
 logger = logging.getLogger(__name__)
 _MODEL_NAMES = [name for name, _ in MODEL_CHOICES]
 _SPEAKER_FIELDS = ("speakers", "min_speakers", "max_speakers")
+_TEXT = "Только текст"
+_TEXT_AND_SPEAKERS = "Текст с разделением на спикеров"
 _HELP = {
     "model": "Крупная модель обычно распознаёт речь точнее, но требует больше памяти. Оценка справа обновится после выбора.",
     "language": "Язык, на котором говорят в записи.",
@@ -30,7 +33,7 @@ _HELP = {
     "batch_size": "Сколько фрагментов одной записи обрабатывать одновременно. Больший пакет требует больше памяти и может ускорить распознавание. Диапазон — от 1 до 32.",
     "auto_batch": "При нехватке памяти Стенограф может уменьшить пакет для одной записи. На следующей снова проверит ваш предел. Модель останется выбранной вами.",
     "cpu_threads": "Верхняя граница числа рабочих потоков движка. Меньшее число оставляет больше процессорного времени другим приложениям.",
-    "diarize": "Разметить голоса сразу, отложить до готовности текста или указать одного спикера без анализа голосов.",
+    "diarize": "Получить текст с таймкодами или дополнительно определить, кто говорит. Готовому тексту можно добавить спикеров позже в очереди.",
     "speakers": "Можно определить число автоматически, указать точное число или задать диапазон.",
     "defer_speakers_on_memory": "Если для разметки не хватает памяти, Стенограф сохранит текст и таймкоды. Когда память освободится, он автоматически вернётся к спикерам.",
 }
@@ -50,6 +53,12 @@ def _time(seconds):
     if minutes >= 60:
         return f"{minutes // 60}:{minutes % 60:02}:{s:02}"
     return f"{minutes:02}:{s:02}"
+
+
+def _record_count(n):
+    if 11 <= n % 100 <= 14:
+        return f"{n} записей"
+    return f"{n} " + ("запись" if n % 10 == 1 else "записи" if 2 <= n % 10 <= 4 else "записей")
 
 
 def effective_intake_settings(defaults, overrides=None):
@@ -84,18 +93,17 @@ def _caption(text, name):
 
 
 class _Options(QWidget):
-    """Keyboard-accessible segmented choices; optional numeric entry for batch."""
+    """Keyboard-accessible segmented choices."""
 
     changed = Signal(object)
 
-    def __init__(self, values, *, custom=False):
+    def __init__(self, values):
         super().__init__()
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
         self._group = QButtonGroup(self)
         self._buttons = {}
-        self._number = None
         for value in values:
             button = QPushButton(str(value))
             button.setCheckable(True)
@@ -104,41 +112,83 @@ class _Options(QWidget):
             layout.addWidget(button)
             self._buttons[value] = button
             button.clicked.connect(lambda _, v=value: self.changed.emit(v))
-        if custom:
-            more = _button("Другое…", self._custom_value, "intakeChoice")
-            more.setCheckable(True)
-            self._group.addButton(more)
-            self._buttons[None] = more
-            layout.addWidget(more)
-            self._number = WheelSafeSpinBox()
-            self._number.setRange(1, 32)
-            self._number.setAccessibleName("Другой размер пакета")
-            self._number.setValue(5)
-            self._number.setKeyboardTracking(False)
-            self._number.valueChanged.connect(self.changed.emit)
-            layout.addWidget(self._number)
-            self._number.hide()
 
-    def _custom_value(self):
-        self._number.show()
-        self._number.setFocus()
-        self._number.selectAll()
-        self.changed.emit(self._number.value())
-
+    def resizeEvent(self, event):
+        layout = self.layout()
+        required = sum(button.sizeHint().width() for button in self._buttons.values())
+        required += layout.spacing() * (len(self._buttons) - 1)
+        narrow = event.size().width() < required
+        layout.setDirection(QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight)
+        heights = [button.sizeHint().height() for button in self._buttons.values()]
+        self.setMinimumHeight(sum(heights) + layout.spacing()*(len(heights)-1) if narrow else max(heights))
+        super().resizeEvent(event)
     def load(self, value):
-        listed = value in self._buttons
-        chosen = self._buttons.get(value) if listed else self._buttons.get(None)
-        if chosen:
-            chosen.setChecked(True)
-        if self._number:
-            self._number.setVisible(not listed)
-            if not listed:
-                self._number.setValue(value)
-            elif self._number.value() <= 4:
-                self._number.setValue(5)
+        if value in self._buttons:
+            self._buttons[value].setChecked(True)
 
     def allow(self, value, enabled):
         self._buttons[value].setEnabled(enabled)
+
+
+class _BatchField(QWidget):
+    changed = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self._scale = QWidget()
+        scale = QVBoxLayout(self._scale)
+        scale.setSpacing(0)
+        scale.setContentsMargins(0, 0, 0, 0)
+        self._slider = QSlider(Qt.Orientation.Horizontal)
+        self._slider.setRange(1, 4)
+        self._slider.setPageStep(1)
+        self._slider.setAccessibleName("Фрагментов за раз")
+        self._slider.valueChanged.connect(self.changed.emit)
+        scale.addWidget(self._slider)
+        ticks = QHBoxLayout()
+        ticks.setContentsMargins(2, 0, 2, 0)
+        for value in range(1, 5):
+            if value > 1:
+                ticks.addStretch()
+            ticks.addWidget(QLabel(str(value)))
+        scale.addLayout(ticks)
+        row.addWidget(self._scale, 1)
+        self._number = WheelSafeSpinBox()
+        self._number.setRange(1, 32)
+        self._number.setKeyboardTracking(False)
+        self._number.setAccessibleName("Другой размер пакета")
+        self._number.valueChanged.connect(self.changed.emit)
+        row.addWidget(self._number)
+        self._more = _button("Другое…", self._custom)
+        row.addWidget(self._more)
+        self._custom_entry = False
+
+    def _custom(self):
+        self._custom_entry = not self._custom_entry
+        if self._custom_entry:
+            self._number.setValue(self._slider.value())
+            self.load(self._number.value())
+            self._number.setFocus()
+            self._number.selectAll()
+        else:
+            value = min(4,self._number.value())
+            self.load(value)
+            self.changed.emit(value)
+
+    def load(self, value):
+        if value > 4:
+            self._custom_entry = True
+        self._number.blockSignals(True)
+        self._slider.blockSignals(True)
+        self._number.setValue(value)
+        self._slider.setValue(min(4, value))
+        self._number.blockSignals(False)
+        self._slider.blockSignals(False)
+        self._scale.setVisible(not self._custom_entry)
+        self._number.setVisible(self._custom_entry)
+        self._more.setText("Шкала 1–4" if self._custom_entry else "Другое…")
 
 
 class _ProbeSignals(QObject):
@@ -170,6 +220,7 @@ class IntakePage(QWidget):
     settings_changed = Signal(object, dict)
     note_changed = Signal(object, str)
     token_requested = Signal()
+    application_settings_requested = Signal()
     note_location_requested = Signal()
 
     def __init__(self, parent=None):
@@ -184,9 +235,11 @@ class IntakePage(QWidget):
         self._queue_visible = False
         self._running = False
         self._restored_count = 0
+        self._start_count = 0
         self._text_ready = False
         self._speakers_pending = False
         self._recognition_pending = False
+        self._alignment_pending = False
         self._loading = False
         self._fields = {}
         self._reset_buttons = {}
@@ -213,12 +266,11 @@ class IntakePage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
         nav = QHBoxLayout()
-        self._heading = _caption("Подготовка к запуску", "intakeTitle")
-        nav.addWidget(self._heading)
         self._toggle_queue = _button("Показать очередь", self.toggle_queue_requested.emit)
         nav.addWidget(self._toggle_queue)
+        nav.addWidget(_caption("Подготовка к запуску", "intakeMuted"))
         nav.addStretch()
-        nav.addWidget(_button("Закрыть  ·  Esc", self._close))
+        nav.addWidget(_button("Настройки приложения", self.application_settings_requested.emit))
         root.addLayout(nav)
 
         self._scroll = QScrollArea()
@@ -232,6 +284,12 @@ class IntakePage(QWidget):
         flow = QVBoxLayout(body)
         flow.setContentsMargins(6, 8, 6, 8)
         flow.setSpacing(14)
+        heading = QHBoxLayout()
+        heading.addWidget(_caption("Добавить записи", "intakeTitle"))
+        self._file_count = _caption("", "intakeMuted")
+        heading.addWidget(self._file_count, 1)
+        heading.addWidget(_button("Закрыть  ·  Esc", self._close))
+        flow.addLayout(heading)
 
         self._band = QFrame(objectName="intakeBand")
         band_layout = QVBoxLayout(self._band)
@@ -246,8 +304,12 @@ class IntakePage(QWidget):
         self._chips_panel = QWidget()
         self._chips = QHBoxLayout(self._chips_panel)
         self._chips.setContentsMargins(0, 0, 0, 0)
-        band_layout.addWidget(self._chips_panel)
         flow.addWidget(self._band)
+        selection = QHBoxLayout()
+        self._scope_caption = _caption("Параметры для", "intakeMuted")
+        selection.addWidget(self._scope_caption)
+        selection.addWidget(self._chips_panel, 1)
+        flow.addLayout(selection)
 
         self._columns = QGridLayout()
         self._columns.setContentsMargins(0, 0, 0, 0)
@@ -275,17 +337,16 @@ class IntakePage(QWidget):
         self._device = self._combo("device", [("Видеокарта NVIDIA · CUDA","cuda"),("Процессор (CPU)","cpu")])
         self._precision = _Options(["float16", "int8", "float32"])
         self._precision.changed.connect(lambda value: self._edit("compute_type", value))
-        self._batch = _Options([1, 2, 3, 4], custom=True)
+        self._batch = _BatchField()
         self._batch.changed.connect(lambda value: self._edit("batch_size", value))
-        self._auto = QCheckBox("Уменьшать batch")
+        self._auto = QCheckBox("Уменьшать batch при нехватке памяти")
         self._auto.clicked.connect(lambda value: self._edit("auto_batch", value))
         self._threads = WheelSafeSpinBox()
         self._threads.setRange(1, os.cpu_count() or 1)
         self._threads.setKeyboardTracking(False)
         self._threads.valueChanged.connect(lambda value: self._edit("cpu_threads", value))
-        self._diarization = self._combo("diarize", [
-            ("Сразу после распознавания","now"),("Отложить разметку","later"),
-            ("Один спикер","one"),("Без разметки","off")])
+        self._diarization = _Options([_TEXT, _TEXT_AND_SPEAKERS])
+        self._diarization.changed.connect(lambda value: self._edit("diarize", value == _TEXT_AND_SPEAKERS))
         self._speakers = SpeakerCountField()
         self._speakers.findChild(QLabel).hide()
         self._speakers.changed.connect(self._speaker_edit)
@@ -293,23 +354,34 @@ class IntakePage(QWidget):
         self._field("language", "Язык речи", self._language, 0, 1)
         self._field("device", "Обрабатывать на", self._device, 1, 0)
         self._field("compute_type", "Точность вычислений", self._precision, 1, 1)
-        self._field("batch_size", "Фрагментов за раз (batch)", self._batch, 2, 0)
-        self._field("auto_batch", "При нехватке памяти", self._auto, 2, 1)
-        self._field("cpu_threads", "Лимит потоков CPU", self._threads, 3, 0)
-        self._field("diarize", "Разметка спикеров", self._diarization, 4, 0)
-        self._field("speakers", "Количество спикеров", self._speakers, 4, 1)
-        self._defer_speakers = QCheckBox("Если памяти мало — разметить спикеров позже")
+        self._field("diarize", "Результат", self._diarization, 2, 0)
+        self._field("speakers", "Количество спикеров", self._speakers, 2, 1)
+        self._field("batch_size", "Фрагментов за раз (batch)", self._batch, 3, 0)
+        self._field("auto_batch", "При нехватке памяти", self._auto, 3, 1)
+        self._defer_speakers = QCheckBox("При нехватке памяти разметить\nспикеров позже автоматически")
         self._defer_speakers.clicked.connect(lambda value: self._edit("defer_speakers_on_memory", value))
-        self._field("defer_speakers_on_memory", "Порядок обработки", self._defer_speakers,
-                    5, 0, span=2)
+        self._field("defer_speakers_on_memory", "Разметка при нехватке памяти", self._defer_speakers, 4, 1)
+        self._field("cpu_threads", "Лимит потоков CPU", self._threads, 4, 0)
         self._grid.setColumnStretch(0, 1)
         self._grid.setColumnStretch(1, 1)
+        self._advanced = QPushButton("Дополнительные параметры")
+        self._advanced.setCheckable(True)
+        self._advanced.setObjectName("intakeLink")
+        form.addWidget(self._advanced, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._advanced_panel = QWidget()
+        advanced = QVBoxLayout(self._advanced_panel)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.addWidget(self._fields["cpu_threads"])
         token_row = QHBoxLayout()
+        advanced.addLayout(token_row)
+        token_row.setContentsMargins(0, 0, 0, 0)
         self._token_status = _caption("", "intakeMuted")
         token_row.addWidget(self._token_status, 1)
         self._token_btn = _button("Изменить токен…", self.token_requested.emit, "intakeLink")
         token_row.addWidget(self._token_btn)
-        form.addLayout(token_row)
+        form.addWidget(self._advanced_panel)
+        self._advanced.toggled.connect(self._advanced_panel.setVisible)
+        self._advanced_panel.hide()
         form.addStretch(1)
 
         self._card = QFrame(objectName="intakeCard")
@@ -321,18 +393,15 @@ class IntakePage(QWidget):
         self._card_context = _caption("", "intakeMuted")
         self._kind = QLabel()
         self._budget = _caption("", "intakeNumber")
-        self._bar = QProgressBar()
-        self._bar.setObjectName("intakeBudget")
-        self._bar.setTextVisible(False)
-        self._bar.setRange(0, 1000)
-        self._bar.setFixedHeight(7)
+        self._ram_gauge = MemoryGauge("Оперативная память компьютера")
+        self._vram_gauge = MemoryGauge("Видеопамять компьютера", video=True)
         self._breakdown = _caption("", "intakeMuted")
         self._breakdown.setTextFormat(Qt.TextFormat.RichText)
         self._breakdown.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._advice = _caption("", "intakeAdvice")
         self._suggest = _button("", self._use_model, "intakeLink")
-        for w in (self._card_title, self._card_context, self._kind, self._budget, self._bar,
-                  self._breakdown, self._advice, self._suggest):
+        for w in (self._card_title, self._card_context, self._ram_gauge, self._vram_gauge,
+                  self._kind, self._breakdown, self._budget, self._advice, self._suggest):
             panel.addWidget(w)
         panel.addStretch(1)
         self._stacked = None
@@ -352,10 +421,15 @@ class IntakePage(QWidget):
         self._note.editingFinished.connect(self.flush_note)
         notes.addWidget(self._note)
         flow.addWidget(self._note_panel)
+        self._note_panel.hide()
         flow.addStretch(1)
         actions = QHBoxLayout()
+        action_status = QVBoxLayout()
+        self._launch_hint = _caption("", "intakeMuted")
+        action_status.addWidget(self._launch_hint)
         self._save_status = _caption("", "intakeMuted")
-        actions.addWidget(self._save_status, 1)
+        action_status.addWidget(self._save_status)
+        actions.addLayout(action_status, 1)
         self._retry_note = _button("Повторить сохранение", self.retry_notes)
         self._retry_note.hide()
         actions.addWidget(self._retry_note)
@@ -372,15 +446,15 @@ class IntakePage(QWidget):
           QFrame#intakeCard QLabel, QFrame#intakeBand QLabel, QFrame#intakeBand QWidget#chips { background: transparent; }
           QLabel#intakeTitle { font-size: 21px; font-weight: 600; }
           QLabel#intakeSubtitle, QLabel#intakeBandTitle { font-size: 16px; font-weight: 600; }
-          QLabel#intakeNumber { font-size: 24px; font-weight: 600; }
+          QLabel#intakeNumber { font-size: 16px; font-weight: 600; }
           QLabel#intakeMuted { color: #a6adc8; }
           QPushButton#intakeLink { background: transparent; color: #89b4fa; padding: 3px; }
           QToolButton#intakeHelp { border: 1px solid #767b94; border-radius: 8px; color: #cdd6f4; }
           QPushButton#intakeChoice { padding: 5px 6px; background: #313244; border: 1px solid #45475a; }
           QPushButton#intakeChoice:checked { background: #394969; border: 1px solid #89b4fa; }
           QPushButton#intakeChoice:disabled { color: #777a90; }
-          QProgressBar#intakeBudget { background: #414759; border: 0; border-radius: 3px; }
-          QProgressBar#intakeBudget::chunk { background: #89b4fa; border-radius: 3px; }
+          QPushButton#startBtn:enabled { background: #a9c7ff; color: #182136; font-weight: 600; }
+          QLabel#intakeAdvice { padding: 8px; border-radius: 4px; }
         """)
         self._chips_panel.setObjectName("chips")
 
@@ -461,7 +535,7 @@ class IntakePage(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._layout_columns(event.size().width() < 790)
+        self._layout_columns(event.size().width() < 1130)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -485,12 +559,14 @@ class IntakePage(QWidget):
 
     def set_context(self, paths, defaults, *, selected=None, overrides=None, note="",
                     durations=None, queue_visible=False, running=False, restored_count=0,
-                    text_ready=False, speakers_pending=False, recognition_pending=False):
+                    text_ready=False, speakers_pending=False, recognition_pending=False,
+                    alignment_pending=False, start_count=None):
         changed_scope = self._selected != selected
         if changed_scope:
             self.flush_note()
         self._selected = selected
         self._paths = list(paths)
+        self._start_count = len(paths) if start_count is None else start_count
         self._defaults = effective_intake_settings(defaults)
         self._overrides = dict(overrides or {}) if selected is not None else {}
         self._durations = durations or {}
@@ -498,12 +574,17 @@ class IntakePage(QWidget):
         self._running = running
         self._restored_count = restored_count
         self._recognition_pending = selected is not None and recognition_pending
-        self._text_ready = selected is not None and text_ready and not self._recognition_pending
+        self._alignment_pending = selected is not None and alignment_pending
+        self._text_ready = selected is not None and text_ready and not (
+            self._recognition_pending or self._alignment_pending
+        )
         self._speakers_pending = self._text_ready and speakers_pending
         displayed_note = self._note_drafts.get(selected, note or "")
         if self._note.text() != displayed_note:
             self._note.setText(displayed_note)
         if changed_scope:
+            self._batch._custom_entry = False
+            self._note_panel.hide()
             self._save_status.clear()
             self._restore_note_status()
         self._render()
@@ -531,32 +612,38 @@ class IntakePage(QWidget):
             self._auto.setChecked(bool(cfg.get("auto_batch")))
             self._threads.setValue(normalize_cpu_threads(cfg.get("cpu_threads")))
             self._fields["cpu_threads"].setVisible(cpu)
-            mode = "later" if cfg["archive_mode"] else "off" if not cfg["diarize"] else "one" if cfg["speakers"] == 1 else "now"
-            self._diarization.setCurrentIndex(self._diarization.findData(mode))
+            wants_speakers = bool(cfg["diarize"] and not cfg["archive_mode"])
+            needs_model = wants_speakers and cfg["speakers"] != 1
+            self._diarization.load(_TEXT_AND_SPEAKERS if wants_speakers else _TEXT)
             self._speakers.load(cfg)
-            self._fields["speakers"].setEnabled(mode not in ("one", "off"))
+            self._fields["speakers"].setEnabled(wants_speakers)
             self._defer_speakers.setChecked(cfg["defer_speakers_on_memory"])
-            self._fields["defer_speakers_on_memory"].setVisible(mode == "now")
+            self._fields["defer_speakers_on_memory"].setVisible(needs_model)
             self._token_status.setText("Токен Hugging Face подключён" if cfg.get("hf_token") else "Токен Hugging Face ещё не указан")
-            self._token_btn.setVisible(mode not in ("one", "off"))
-            self._token_status.setVisible(mode not in ("one", "off"))
+            self._token_btn.setVisible(needs_model)
+            self._token_status.setVisible(needs_model)
+            self._advanced.setVisible(cpu or needs_model)
+            self._advanced_panel.setVisible(self._advanced.isChecked() and (cpu or needs_model))
+            self._advanced.setText("Дополнительные параметры · подключить Hugging Face…"
+                                   if needs_model and not cfg.get("hf_token") else "Дополнительные параметры")
             self._toggle_queue.setText("Скрыть очередь" if self._queue_visible else "Показать очередь")
-            self._title.setText(self._selected.name if file_view else "Общие параметры очереди")
+            self._title.setText("Параметры записи" if file_view else "Общие параметры")
             scope_hint = ("Индивидуальные параметры · «Сбросить» вернёт значение очереди" if file_view
                           else "Применяются ко всем записям без индивидуальных настроек")
             if self._running:
                 scope_hint += " · Изменения действуют при следующем запуске записи"
             self._scope_label.setText(scope_hint)
+            self._scope_label.setVisible(self._running)
             self._reset.setVisible(file_view and bool(self._overrides))
             for key, btn in self._reset_buttons.items():
                 overridden = any(k in self._overrides for k in _FIELD_KEYS.get(key, (key,)))
                 btn.setVisible(file_view and overridden)
-                self._source_labels[key].setVisible(file_view and not overridden)
-            self._note_panel.setVisible(file_view)
+                self._source_labels[key].hide()
             self._start_one.setVisible(file_view)
             self._start_one.setEnabled(not self._running or self._text_ready and not self._speakers_pending)
-            self._start_all.setEnabled(bool(self._paths) and not self._running)
-            self._start_all.setText(f"Запустить всю очередь ({len(self._paths)})" if self._paths else "Запустить очередь")
+            self._start_all.setEnabled(bool(self._start_count) and not self._running)
+            self._start_all.setText("Транскрибировать " + _record_count(self._start_count)
+                                    if self._start_count else "Транскрибировать")
             self._update_chips()
         finally:
             self._loading = False
@@ -567,15 +654,19 @@ class IntakePage(QWidget):
     def _update_chips(self):
         count = len(self._paths)
         self._band.setMinimumHeight(98)
-        self._browse.setText("Добавить ещё" if count else "Выбрать файлы")
-        self._drop_label.setText("Перетащите сюда аудио или видео")
+        known = [self._durations.get(path) for path in self._paths]
+        self._file_count.setText((_record_count(count) if count else "") +
+                                 (f"  ·  {_time(sum(known))}" if known and all(known) else ""))
+        self._browse.setText("Выбрать файлы…")
+        self._drop_label.setText("Перетащите сюда видео или аудио")
         if self._restored_count:
             self._drop_hint.setText(f"Восстановлено записей из очереди: {self._restored_count}. Загружены ваши сохранённые параметры.")
         elif count:
-            self._drop_hint.setText(f"Записей в очереди: {count}. Выберите запись для индивидуальной настройки.")
+            self._drop_hint.setText("Можно добавить ещё несколько файлов")
         else:
             self._drop_hint.setText("Один файл, несколько записей или вся подборка сразу")
         self._chips_panel.setVisible(bool(count) and not self._queue_visible)
+        self._scope_caption.setVisible(bool(count) and not self._queue_visible)
         visible = self._paths[:3]
         if self._selected and self._selected not in visible:
             visible = [*visible[:2], self._selected]
@@ -591,7 +682,7 @@ class IntakePage(QWidget):
         if self._queue_visible or not count:
             return
         for path in [None, *visible]:
-            label = path.name if path else "Вся очередь"
+            label = path.name if path else "Всей очереди"
             if path and self._durations.get(path):
                 label += f" · {_time(self._durations[path])}"
             chip = _button(label, lambda _, p=path: self._choose_scope(p), "intakeChoice")
@@ -626,11 +717,7 @@ class IntakePage(QWidget):
         elif key == "compute_type" and cfg.get("background_cpu") and value != "int8":
             changes["background_cpu"] = False
         elif key == "diarize":
-            changes = {"diarize": value != "off", "archive_mode": value == "later"}
-            if value == "one":
-                changes.update(speakers=1, min_speakers=None, max_speakers=None)
-            elif cfg["speakers"] == 1:
-                changes.update(speakers=0,min_speakers=None,max_speakers=None)
+            changes = {"diarize": value, "archive_mode": False}
         self._apply(changes)
 
     def _speaker_edit(self):
@@ -682,6 +769,7 @@ class IntakePage(QWidget):
 
     def focus_note(self):
         if self._selected is not None:
+            self._note_panel.show()
             self._scroll.ensureWidgetVisible(self._note)
             self._note.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -722,7 +810,7 @@ class IntakePage(QWidget):
         settings = self._settings()
         if self._probe is not None or (self._speakers_pending and settings["speakers"] == 1):
             return
-        self._probe = _MemoryProbe(settings["device"] == "cuda")
+        self._probe = _MemoryProbe(True)
         self._probe.signals.ready.connect(self._memory_ready, Qt.ConnectionType.QueuedConnection)
         QThreadPool.globalInstance().start(self._probe)
 
@@ -736,6 +824,12 @@ class IntakePage(QWidget):
 
     def _update_estimate(self):
         cfg = self._settings()
+        memory = self._memory or hardware.MemoryInfo(False)
+        cuda = cfg["device"] == "cuda"
+        self._ram_gauge.set_values(memory.ram_total_gb, memory.ram_free_gb, memory.process_ram_gb)
+        display = hardware.memory_for_display(memory) if self._memory is not None else memory
+        self._vram_gauge.set_values(display.vram_total_gb, display.vram_free_gb, display.process_vram_gb)
+        self._device.setItemText(self._device.findData("cuda"), memory.gpu_name or "Видеокарта NVIDIA · CUDA")
         one_speaker = self._speakers_pending and cfg["speakers"] == 1
         for field in (self._kind, self._breakdown, self._advice):
             field.setVisible(not one_speaker)
@@ -743,110 +837,125 @@ class IntakePage(QWidget):
             self._card_title.setText("Разметка спикеров")
             self._card_context.setText("Текст и таймкоды уже сохранены")
             self._budget.setText("Один спикер · модели не загружаются")
+            self._launch_hint.setText("Метки спикера добавятся к готовому тексту.")
             self._suggested_model = None
-            for control in (self._bar, self._suggest, self._try):
-                control.hide()
+            self._suggest.hide()
+            self._try.hide()
             self._start_one.setText("Продолжить разметку")
             return
-        cuda = cfg["device"] == "cuda"
+
         cfg["diarize"] = cfg["diarize"] and not cfg["archive_mode"]
         cfg["num_speakers"] = cfg["speakers"] or None
         cfg["diarize_only"] = self._speakers_pending
+        if self._alignment_pending:
+            cfg["resource_phase"] = "align"
         paths = [self._selected] if self._selected else self._paths
         durations = [self._durations.get(p) or 0 for p in paths]
         duration = max(durations, default=0.0)
         unknown = durations.count(0)
-        memory = self._memory if self._memory is not None else hardware.MemoryInfo(False)
-        requested = hardware.assess_config(cfg, memory, longest_seconds=duration, unknown_files=unknown, suggest=False)
+        arguments = dict(longest_seconds=duration, unknown_files=unknown)
+        requested = hardware.assess_config(cfg, memory, **arguments, suggest=False)
         profile = cfg
         rec = requested
-        if paths and not unknown and not requested.fits:
-            plan = hardware.plan_recording(cfg, memory, longest_seconds=duration)
-            profile = plan.settings
-            rec = plan.estimate
-        adjusted = profile["batch_size"] != cfg["batch_size"] or profile.get("speakers_deferred", False)
-        main = rec.vram if cuda else rec.ram
-        self._card_title.setText("Память для разметки спикеров" if self._speakers_pending else
-                                 "Оценка для этой записи" if self._selected else "Оценка памяти")
-        context = ("Текст и таймкоды уже сохранены" if self._speakers_pending else
-                   "При повторном распознавании" if self._text_ready or self._recognition_pending else
-                   "Первый запуск с этими параметрами")
-        if duration:
-            context += f" · {'длительность' if self._selected else 'самая длинная запись'} {_time(duration)}"
-        if adjusted:
-            context += f"\nДля старта · batch {profile['batch_size']}"
-            if profile.get("speakers_deferred"):
-                context += " · спикеры автоматически позже"
+        if paths and (self._alignment_pending or not unknown and not requested.fits):
+            plan = hardware.plan_recording(cfg, memory, **arguments)
+            profile, rec = plan.settings, plan.estimate
+
+        self._card_title.setText("Память для выравнивания таймкодов" if self._alignment_pending else
+                                 "Память для разметки спикеров" if self._speakers_pending else
+                                 "Память на одну запись")
+        if self._speakers_pending:
+            context = "Текст и таймкоды уже сохранены"
+        elif self._alignment_pending:
+            context = "Распознанный текст сохранён"
+            if profile.get("diarize") and cfg["num_speakers"] != 1:
+                context += " · В оценку входит разметка спикеров"
+        else:
+            result = _TEXT_AND_SPEAKERS if cfg["diarize"] else _TEXT
+            context = f"{result} · {cfg['model']} · {cfg['compute_type']} · batch {cfg['batch_size']}"
         self._card_context.setText(context)
-        self._kind.setText("Видеопамять" if cuda else "Оперативная память")
-        self._budget.setText(f"≈ {_gb(main.needed_gb)}" + (" + аудио" if not cuda and (not paths or unknown) else ""))
-        usable = main.usable_gb
-        self._bar.setVisible(usable is not None)
-        self._bar.setValue(min(1000,round(main.needed_gb / max(0.001,usable or 0) * 1000)))
-        total = memory.vram_total_gb if cuda else memory.ram_total_gb
-        rows = [
-            ("Свободно сейчас", _gb(main.free_gb)),
-            ("Резерв для системы", _gb(main.reserve_gb) if total else "уточняется"),
-            ("Доступно с резервом", _gb(usable)),
-        ]
-        if not self._speakers_pending:
-            rows.append(("Размер Whisper", f"≈ {_gb(hardware.whisper_size_gb(cfg['model'], cfg['compute_type']))}"))
-        if adjusted:
-            requested_budget = requested.vram if cuda else requested.ram
-            rows.append(("С исходными параметрами", f"≈ {_gb(requested_budget.needed_gb)}"))
-        if cuda:
-            suffix = " + аудио" if (not paths or unknown) else ""
-            rows.append(("ОЗУ для обработки", f"≈ {_gb(rec.ram.needed_gb)}{suffix}"))
-            self._device.setItemText(self._device.findData("cuda"),memory.gpu_name or "Видеокарта NVIDIA · CUDA")
-        elif duration:
-            base = hardware.assess_config(profile, memory, suggest=False).ram.needed_gb
-            audio_gb = max(0, rec.ram.needed_gb - base)
-            audio_size = f"≈ {_gb(audio_gb)}" if audio_gb >= .01 else "< 0,01 ГБ"
-            rows.append((f"Буфер аудио для {_time(duration)}", audio_size))
-        if unknown:
-            rows.append(("Уточняем длительность", f"Файлов: {unknown}"))
-        html = "".join(
-            f'<tr><td>{label}</td><td align="right" style="color:#cdd6f4">{value}</td></tr>'
-            for label, value in rows
-        )
-        self._breakdown.setText(f'<table width="100%" cellspacing="4">{html}</table>')
-        short = [(title,b) for title,b in (("ОЗУ",rec.ram),("видеопамяти",rec.vram))
-                 if b is not None and b.usable_gb is not None and b.needed_gb > b.usable_gb]
+
+        # A cheaper start plan must never conceal the shortfall for the selected mode.
+        shown = rec if self._alignment_pending else requested
+        main = shown.vram if cuda else shown.ram
+        unit = "видеопамяти" if cuda else "оперативной памяти"
+        audio_hint = " + аудио" if not cuda and (not paths or unknown) else ""
+        stage = ("Разметка спикеров" if self._speakers_pending else "Выравнивание таймкодов"
+                 if self._alignment_pending else "Текст и спикеры за один проход"
+                 if cfg["diarize"] and cfg["num_speakers"] != 1 else "Текст и таймкоды")
+        self._kind.setText(stage)
+        self._budget.setText(f"Оценка {unit} для этого режима   ≈ {_gb(main.needed_gb)}{audio_hint}")
+        self._breakdown.setText(f"Доступно для запуска   <b>{_gb(main.usable_gb)}</b>"
+                                + (f"   ({_gb(main.reserve_gb)} оставляем системе)" if main.usable_gb is not None else ""))
+
+        missing = self._shortfalls(shown)
+        start_missing = self._shortfalls(rec)
+        pending = self._memory is None or cuda and not self._gpu_probed
         self._suggested_model = None
-        if self._memory is None or (cuda and not self._gpu_probed):
+        if pending:
             advice = "Измеряем доступную память…"
         elif cuda and not memory.cuda_available:
             advice = "Видеокарта CUDA недоступна. Выберите процессор."
-        elif short:
-            operation = "разметки" if self._speakers_pending else f"запуска на batch {profile['batch_size']}"
-            advice = f"Для {operation} нужно ещё " + " и ".join(f"≈ {_gb(b.shortfall_gb)} {title}" for title,b in short)
-            if not unknown and not self._text_ready and cfg["model"] in _MODEL_NAMES:
+        elif missing:
+            advice = "Не хватает " + missing + " для выбранного режима."
+            estimated_start = rec.vram if cuda else rec.ram
+            if rec.fits:
+                split = profile.get("resource_phase") == "recognize"
+                name = "распознавания" if split else "текста и таймкодов" if profile.get("speakers_deferred") else "старта"
+                advice += f"\nДля {name} достаточно ≈ {_gb(estimated_start.needed_gb)} {unit}"
+                if not self._speakers_pending and not self._alignment_pending:
+                    advice += f" на batch {profile['batch_size']}"
+                advice += "."
+                if split:
+                    advice += " Таймкоды будут выровнены отдельным проходом."
+                if profile.get("speakers_deferred"):
+                    advice += " Разметка спикеров начнётся автоматически, когда хватит памяти."
+            elif start_missing and not self._alignment_pending and not self._speakers_pending:
+                advice += f"\nДля старта распознавания на batch {profile['batch_size']} не хватает {start_missing}."
+            if not unknown and not rec.fits and not self._text_ready and not self._alignment_pending and cfg["model"] in _MODEL_NAMES:
                 for model in _MODEL_NAMES[_MODEL_NAMES.index(cfg["model"])+1:]:
-                    test = hardware.plan_recording({**cfg, "model": model}, memory, longest_seconds=duration)
-                    if test.batch is not None:
+                    if hardware.plan_recording({**cfg, "model": model}, memory, **arguments).batch is not None:
                         self._suggested_model = model
                         break
-        elif usable is None or rec.ram.usable_gb is None:
+        elif main.usable_gb is None or rec.ram.usable_gb is None:
             advice = "Свободную память измерить не удалось."
         elif not paths or unknown:
             advice = "Оценку ОЗУ уточним по длительности аудио."
         else:
-            advice = f"По оценке свободно ещё {_gb(usable-main.needed_gb)}"
-        self._advice.setStyleSheet("color: #f9e2af" if short else "color: #a6e3a1" if rec.fits and paths else "color: #a6adc8")
+            advice = "По текущей оценке памяти достаточно."
+        self._advice.setStyleSheet("color:#f9e2af; background:#332e31" if missing and not pending else
+                                   "color:#a6e3a1" if rec.fits and paths else "color:#a6adc8")
         self._advice.setText(advice)
+        if self._running:
+            hint = "Обработка идёт. Изменения применятся при следующем запуске записи."
+        elif self._text_ready:
+            hint = "Готовый текст можно открыть в редакторе."
+        elif not paths:
+            hint = "Добавьте видео или аудио, чтобы начать."
+        elif profile.get("speakers_deferred") and rec.fits:
+            hint = "Сначала будет готов текст. Разметка продолжится автоматически, когда хватит памяти."
+        else:
+            hint = "Записи обрабатываются по очереди."
+        self._launch_hint.setText(hint)
         self._suggest.setVisible(self._suggested_model is not None)
         if self._suggested_model:
             self._suggest.setText(f"Выбрать {self._suggested_model}")
-        pressure = bool(short and paths)
+        pressure = bool(start_missing and paths)
         self._try.setVisible(pressure and not self._running and not self._text_ready)
-        if not self._selected and paths:
-            self._start_all.setText(f"Запустить всю очередь ({len(paths)})")
+        if self._alignment_pending:
+            self._start_one.setText("Продолжить выравнивание")
         elif self._recognition_pending:
             self._start_one.setText("Продолжить распознавание")
         elif self._text_ready:
-            self._start_one.setText("Продолжить разметку" if self._speakers_pending else "Открыть расшифровку")
-        elif self._selected:
-            self._start_one.setText("Ждать памяти для записи" if pressure else "Запустить эту запись")
+            self._start_one.setText("Продолжить разметку" if self._speakers_pending else "Открыть текст")
+        else:
+            self._start_one.setText("Транскрибировать эту запись")
+
+    @staticmethod
+    def _shortfalls(estimate):
+        budgets = (("оперативной памяти", estimate.ram), ("видеопамяти", estimate.vram))
+        return " и ".join(f"≈ {_gb(b.shortfall_gb)} {title}" for title, b in budgets
+                          if b is not None and b.shortfall_gb is not None and b.shortfall_gb > 0)
 
     def _use_model(self):
         if self._suggested_model:

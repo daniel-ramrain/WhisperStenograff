@@ -23,7 +23,7 @@ def test_launch_opens_intake_and_logs_click_locally(tmp_path, restored):
 import sys
 from pathlib import Path
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 from ui import app_logging, main_window, queue_state, settings_dialog
 
 state = Path(sys.argv[1])
@@ -44,7 +44,8 @@ def show(window):
             QApplication.exit(3)
             return
         intake = window._intake
-        if intake._heading.text() != "Подготовка к запуску" or not intake._drop_label.isVisible():
+        titles = [label.text() for label in intake.findChildren(QLabel, "intakeTitle") if label.isVisible()]
+        if "Добавить записи" not in titles or not intake._drop_label.isVisible():
             QApplication.exit(4)
             return
         if restored:

@@ -31,13 +31,15 @@ def test_admission_reports_cheapest_permitted_stage():
                auto_batch=True, diarize=True)
     snapshot = MemoryInfo(True, vram_total_gb=8.6, vram_free_gb=3.71, ram_total_gb=16.4, ram_free_gb=6)
     plan = plan_recording(cfg, snapshot)
-    assert plan.batch is None and plan.settings["batch_size"] == 1
+    assert plan.batch == 2 and plan.settings["resource_phase"] == "recognize"
     assert plan.settings["speakers_deferred"] and not plan.settings["diarize"]
-    assert plan.estimate.vram.shortfall_gb == pytest.approx(.98)
+    assert plan.estimate.vram.shortfall_gb == 0
     selected = plan_recording({**cfg, "auto_batch": False}, snapshot)
-    assert selected.settings["batch_size"] == 4
+    assert selected.batch is None and selected.settings["batch_size"] == 4
+    assert selected.estimate.vram.shortfall_gb == pytest.approx(.27)
     fixed = plan_recording({**cfg, "defer_speakers_on_memory": False}, snapshot)
-    assert fixed.settings["diarize"] and fixed.estimate.vram.shortfall_gb == pytest.approx(2.58)
+    assert fixed.settings["diarize"] and not fixed.settings.get("speakers_deferred")
+    assert fixed.batch == 2 and fixed.settings["resource_phase"] == "recognize"
 
 
 def test_texts_finish_first_then_only_their_speakers_run(window, tmp_path, monkeypatch, sample_result):
@@ -188,6 +190,53 @@ def test_restart_resumes_only_saved_speaker_job(window, tmp_path, monkeypatch, s
         restored.deleteLater()
 
 
+def test_explicit_rediarization_with_existing_labels_survives_wait_and_restart(
+        window, tmp_path, monkeypatch, sample_result):
+    free = [2.0]
+    path, = scheduler(window, monkeypatch, tmp_path, free, count=1)
+    window._on_file_finished(0, sample_result, queue_state.file_fingerprint(path))
+    window._result_editor._table.item(0, 2).setText("Сохранённая правка")
+    window._on_save_result()
+    before = window._queue_entries[path].completion
+    assert before.has_speaker_labels
+    window._start_speaker_pass(paths=[path])
+    assert window._worker is None and window._memory_resume_timer.isActive()
+    assert queue_state.load_queue()[0].requested_speakers
+    assert load_json_result(before.json_path).segments[0].text == "Сохранённая правка"
+    window._on_stop()
+    window.close()
+
+    calls = []
+
+    class Speakers:
+        def diarize_result(self, source, result, config, **kwargs):
+            calls.append(source)
+            labelled = [replace(s, speaker="Новый голос") for s in result.segments]
+            return replace(result, segments=labelled)
+
+    restored = main_window.MainWindow()
+    try:
+        assert restored._needs_speaker_pass(path)
+        monkeypatch.setattr(restored._file_queue, "duration_stats", lambda indices: (1, 0))
+        monkeypatch.setattr(restored, "_ensure_engine", Speakers)
+        restored._start_from_intake(path, False)
+        assert restored._worker is None and restored._memory_resume_timer.isActive()
+        free[0] = 8.0
+        for _ in range(main_window._MEMORY_RESUME_SAMPLES):
+            restored._check_memory_resume()
+        wait_for(lambda: restored._worker is None)
+        assert calls == [path]
+        updated, = queue_state.load_queue()
+        assert not updated.requested_speakers and updated.completion.has_speaker_labels
+        saved = load_json_result(updated.completion.json_path)
+        assert saved.segments[0].text == "Сохранённая правка"
+        assert saved.segments[0].speaker == "Новый голос"
+    finally:
+        logging.getLogger().removeHandler(restored._log_panel.log_handler)
+        restored.close()
+        restored.deleteLater()
+
+
 def test_speaker_failure_keeps_text_and_explains_incomplete_queue(window, tmp_path, monkeypatch, sample_result):
     w = window
     path, = scheduler(w, monkeypatch, tmp_path, [4.5], count=1)
@@ -212,7 +261,7 @@ def test_speaker_failure_keeps_text_and_explains_incomplete_queue(window, tmp_pa
     assert w._file_queue.statuses == [FileStatus.TEXT_READY]
     assert "разметку можно повторить" in w._file_queue._rows[0].accessibleDescription()
     assert w._progress_card._status.text() == "Текст готов · разметку спикеров можно повторить"
-    assert w._progress_card._queue_summary.text() == "Готово 0 из 1  ·  Повторить разметку: 1"
+    assert w._progress_card._queue_summary.text() == "Текст 1/1  ·  Спикеры 0/1  ·  Повторить разметку: 1"
     assert "полностью обработано 0 из 1, текст готов: 1, повторить разметку: 1" in summaries[-1]
     assert w._queue_entries[path].completion.has_current_transcript(path)
 

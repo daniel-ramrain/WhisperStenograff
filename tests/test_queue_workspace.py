@@ -51,6 +51,58 @@ def media(tmp_path, name):
     return path
 
 
+@pytest.mark.parametrize(("speaker_goals", "first_silent", "initial", "final"), [
+    ((True, True), False, "Текст 0/2  ·  Спикеры 0/2", "Текст 2/2  ·  Спикеры 2/2"),
+    ((True, False), False, "Текст 0/2  ·  Спикеры 0/1", "Текст 2/2  ·  Спикеры 1/1"),
+    ((False, False), False, "Текст 0/2", "Текст 2/2"),
+    ((True, True), True, "Текст 0/2  ·  Спикеры 0/2", "Текст 2/2  ·  Спикеры 1/1  ·  Без речи: 1"),
+], ids=["both", "mixed", "text-only", "silence"])
+def test_batch_summary_counts_only_requested_stages_and_keeps_final_result(
+    window, tmp_path, sample_result, monkeypatch, speaker_goals, first_silent, initial, final,
+):
+    a, b, old = (media(tmp_path, name) for name in ("a.wav", "b.wav", "old.wav"))
+    window._file_queue.add_paths([a, b, old], animate=False)
+    window._on_file_finished(2, sample_result, queue_state.file_fingerprint(old))
+    window._change_settings(None, {"diarize": speaker_goals[0], "archive_mode": False})
+    window._change_settings(b, {"diarize": speaker_goals[1]})
+    entered, finish = threading.Event(), threading.Event()
+
+    class Engine:
+        def run(self, path, config, **kwargs):
+            if path == a:
+                entered.set()
+                assert finish.wait(5)
+                if first_silent:
+                    return TranscribeResult()
+            return sample_result
+
+    monkeypatch.setattr(window, "_ensure_engine", Engine)
+    window._start_pass([0, 1], include_new=False)
+    try:
+        wait_for(entered.is_set)
+        assert window._progress_card._queue_summary.text() == initial
+    finally:
+        finish.set()
+    wait_for(lambda: window._worker is None)
+    assert window._run_paths is None
+    assert window._progress_card._queue_summary.text() == final
+
+
+def test_restored_queue_summary_shows_both_ready_files(window, tmp_path, sample_result):
+    files = [media(tmp_path, name) for name in ("first.wav", "second.wav")]
+    window._file_queue.add_paths(files, animate=False)
+    for index, path in enumerate(files):
+        window._on_file_finished(index, sample_result, queue_state.file_fingerprint(path))
+
+    reopened = main_window.MainWindow()
+    try:
+        assert reopened._progress_card._queue_summary.text() == "Готово 2 из 2"
+    finally:
+        logging.getLogger().removeHandler(reopened._log_panel.log_handler)
+        reopened.close()
+        reopened.deleteLater()
+
+
 def test_unavailable_cuda_persists_all_failed_rows_in_one_write(window, tmp_path, monkeypatch):
     from ui.hardware import MemoryInfo
     files = [media(tmp_path, f"clip-{i}.wav") for i in range(8)]
@@ -171,6 +223,7 @@ def test_restored_queue_opens_archived_silence_on_click(window, tmp_path):
     reopened._show_workspace()
     try:
         assert reopened._file_queue.statuses == [FileStatus.NO_SPEECH, FileStatus.PENDING]
+        assert reopened._progress_card._queue_summary.text() == "Готово 1 из 2"
         assert reopened._open_path is None
         reopened._file_queue.select_file(0)
         assert reopened._open_path == a
@@ -346,8 +399,8 @@ def test_assign_one_speaker_to_selected_text_without_running_models(window, tmp_
         w._on_file_finished(index, text, queue_state.file_fingerprint(paths[index]))
     monkeypatch.setattr(w, "_ensure_engine", object)
     w._file_queue.select_file(0)
-    w._file_queue._list.item(2).setSelected(True)
-    w._one_speaker_btn.click()
+    w._file_queue.set_checked_paths([paths[0], paths[2]])
+    w._commands.one_speaker.trigger()
     wait_for(lambda: w._worker is None)
     assert w._file_queue.statuses == [FileStatus.DONE, FileStatus.TEXT_READY, FileStatus.DONE, FileStatus.PENDING]
     for index, entry in enumerate(queue_state.load_queue()[:3]):
@@ -482,7 +535,7 @@ def test_inline_recommendation_is_explicit_scoped_and_rechecked(window, tmp_path
     w._open_intake(pending)
     w._intake.set_durations({ready: 700.0, pending: 600.0})
     # Enough for a smaller model, but not the selected large-v3.
-    free = MemoryInfo(False, ram_total_gb=16, ram_free_gb=4.8)
+    free = MemoryInfo(False, ram_total_gb=16, ram_free_gb=3.9)
     w._intake._memory_ready(free, False)
     assert w._intake._suggest.isVisible()
     assert w._effective_settings(pending)["model"] == "large-v3"
@@ -541,7 +594,7 @@ def test_append_during_real_worker_pass(window, tmp_path, sample_result, monkeyp
             wait_for(lambda: w._worker is None)
             assert calls == files[:1]
             assert w._file_queue.statuses == [FileStatus.PENDING] * 3
-            assert w._start_btn.text() == "Продолжить"
+            assert w._resume_btn.isVisible()
             w._on_start()
     finally:
         release.set()
@@ -646,7 +699,7 @@ def test_soft_pause_preserves_priority_and_can_be_reversed(window, gated_engine,
         receipts = {entry.path: entry.completion for entry in queue_state.load_queue()}
         assert receipts[a].is_current(a)
         assert receipts[b] is None and receipts[c] is None
-        assert w._start_btn.isEnabled() and w._start_btn.text() == "Продолжить"
+        assert w._resume_btn.isEnabled() and w._resume_btn.isVisible()
         w._on_start()
         wait_for(lambda: w._worker is None)
     assert engine.calls == [a, c, b]
@@ -709,7 +762,7 @@ def test_memory_budget_defers_long_file_and_processes_later_short_files(window, 
     w = window
     paths = [media(tmp_path, name) for name in ("long.wav", "short1.wav", "short2.wav")]
     w._file_queue.add_paths(paths)
-    configure_memory_admission(w, monkeypatch, [10_800.0, 7.0, 10.0], [4.3])
+    configure_memory_admission(w, monkeypatch, [21_600.0, 7.0, 10.0], [4.3])
     calls = []
 
     class Engine:
@@ -788,7 +841,7 @@ def test_retry_marked_keeps_unmarked_and_new_files_for_later(window, gated_engin
         w._record_issue(i, "Мало ОЗУ", queue_state.file_fingerprint(path), deferred=True)
     w._save_queue()
     w._file_queue.set_checked_paths([b])
-    w._retry_selected_btn.click()
+    w._start_btn.click()
     wait_for(lambda: gated_engine.calls == [b])
     w._file_queue.add_paths([appended])
     gated_engine.release.set()
@@ -811,7 +864,7 @@ def test_cancelled_preflight_keeps_persisted_retry_reason(window, tmp_path, monk
     w._file_queue.set_checked_paths([path])
     monkeypatch.setattr(w, "_memory_candidate", lambda indices: (None, []))
 
-    w._retry_selected_btn.click()
+    w._start_btn.click()
 
     assert w._worker is None
     assert w._file_queue.statuses == [FileStatus.DEFERRED]
@@ -834,8 +887,8 @@ def test_speaker_oom_checks_memory_before_next_speaker_file(window, tmp_path, sa
             calls.append(path)
             raise MemoryError("test allocation failure")
 
-    def reject_next(indices, *, diarize_only):
-        assert diarize_only
+    def reject_next(indices, **options):
+        assert all(w._needs_speaker_pass(w._file_queue.files[i]) for i in indices)
         if indices == [0, 1]:
             return 0, []
         assert indices == [1]
@@ -849,8 +902,11 @@ def test_speaker_oom_checks_memory_before_next_speaker_file(window, tmp_path, sa
     wait_for(lambda: w._worker is None)
 
     assert calls == [first]
-    assert w._file_queue.statuses == [FileStatus.DONE, FileStatus.DONE]
-    assert queue_state.load_queue() == receipts
+    assert w._memory_resume_timer.isActive()
+    assert w._file_queue.statuses == [FileStatus.TEXT_READY, FileStatus.TEXT_READY]
+    saved = queue_state.load_queue()
+    assert all(e.requested_speakers for e in saved)
+    assert [e.completion for e in saved] == [e.completion for e in receipts]
 
 
 def test_speaker_admission_skips_missing_gpu_without_replacing_saved_text(
@@ -880,9 +936,12 @@ def test_speaker_admission_skips_missing_gpu_without_replacing_saved_text(
     wait_for(lambda: w._worker is None)
 
     assert calls == [cpu]
-    assert queue_state.load_queue()[0] == before
+    skipped = queue_state.load_queue()[0]
+    assert skipped.completion == before.completion
+    assert skipped.requested_speakers
     assert before.completion.json_path.read_bytes() == original
-    assert w._file_queue.statuses[0] == FileStatus.DONE
+    assert w._file_queue.statuses[0] == FileStatus.TEXT_READY
+    assert w._speaker_stages[gpu] == "retry"
 
 
 def test_running_memory_check_cancels_only_after_repeated_pressure(window, gated_engine, tmp_path, monkeypatch):

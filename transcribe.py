@@ -254,16 +254,18 @@ _STEP_ORDER = [
 ]
 
 
-def overall_progress(step_value: str, progress: float) -> float:
+def overall_progress(step_value: str, progress: float, *, steps=None) -> float:
     """Map a (step, in-step fraction) pair to a 0..1 overall fraction."""
     progress = max(0.0, min(1.0, progress))
     acc = 0.0
-    for s in _STEP_ORDER:
+    stages = _STEP_ORDER if steps is None else steps
+    total = sum(_STEP_WEIGHTS[s] for s in stages) if steps is not None else 1.0
+    for s in stages:
         weight = _STEP_WEIGHTS[s]
         if s == step_value:
-            return acc + weight * progress
+            return min(1.0, (acc + weight * progress) / total)
         acc += weight
-    return min(1.0, acc)
+    return 1.0
 
 
 @dataclass
@@ -281,6 +283,7 @@ class TranscribeConfig:
     output_dir: Optional[Path] = None
     cpu_threads: Optional[int] = None
     recognition_attempt: Optional[str] = None
+    resource_phase: str | None = None
 
     @property
     def cpu_thread_limit(self) -> Optional[int]:
@@ -308,6 +311,16 @@ class Segment:
     end: float
     text: str
     speaker: str = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class RecognitionCheckpoint:
+    """Durably saved Whisper output ready for a separate alignment pass."""
+    name: str
+
+
+class AlignmentCheckpointUnavailable(RuntimeError):
+    """Alignment cannot continue with the currently selected source and settings."""
 
 
 @dataclass
@@ -347,7 +360,10 @@ class TranscribeEngine:
     load, and a back-to-back multi-gigabyte allocation fails before the previous
     one is returned to the OS. Loading once and reusing avoids that entirely.
 
-    Call `unload()` once the whole batch is done to release all models.
+    A split queue uses `prepare_phase()` to keep one model family warm at a
+    time. Its recognition pass returns a local checkpoint for the alignment
+    pass; files without speech finish immediately. Call `unload()` when the
+    batch is done to release all models.
     """
 
     def __init__(self):
@@ -366,7 +382,7 @@ class TranscribeEngine:
         should_stop: CancelCallback = None,
         *,
         on_partial: PartialCallback = None,
-    ) -> TranscribeResult:
+    ) -> TranscribeResult | RecognitionCheckpoint:
         with self._cpu_threads(config.cpu_thread_limit):
             return self._run(input_path, config, on_progress, should_stop, on_partial)
 
@@ -412,6 +428,8 @@ class TranscribeEngine:
             {"start": segment.start, "end": segment.end} for segment in result.segments
         ]}
         with self._cpu_threads(config.cpu_thread_limit):
+            if config.resource_phase == "speakers":
+                self.prepare_phase("speakers")
             audio = self._load_audio(input_path, config.cpu_thread_limit, should_stop)
             self._check_cancel(should_stop)
             labeled = self._diarize(audio, timed_segments, config, on_progress, should_stop)
@@ -433,8 +451,8 @@ class TranscribeEngine:
         on_progress: ProgressCallback,
         should_stop: CancelCallback,
         on_partial: PartialCallback = None,
-    ) -> TranscribeResult:
-        t_start = time.time()
+    ) -> TranscribeResult | RecognitionCheckpoint:
+        t_start = time.monotonic()
         warnings: list[str] = []
 
         logger.info("Файл: %s | модель=%s | устройство=%s/%s | батч=%d | "
@@ -444,45 +462,80 @@ class TranscribeEngine:
         logger.info("Память перед обработкой: %s", _mem_line(include_gpu=config.device == "cuda"))
 
         self._check_cancel(should_stop)
-        t_step = time.time()
-        self._report(on_progress, Step.LOAD_AUDIO, 0.0, "Загрузка аудио…")
+        phase = config.resource_phase
+        if phase is not None:
+            if phase not in ("recognize", "align"):
+                raise ValueError(f"Неизвестный этап распознавания: {phase}")
+            self.prepare_phase(phase)
         checkpoint = self._checkpoint_location(input_path, config)
-        audio = self._load_audio(input_path, config.cpu_thread_limit, should_stop)
-        duration_audio = len(audio) / 16_000
-        self._report(on_progress, Step.LOAD_AUDIO, 1.0,
-                     f"Аудио загружено ({duration_audio:.0f} с)")
-        logger.info("Шаг «загрузка аудио»: %.1f с (длительность аудио %.0f с)",
-                    time.time() - t_step, duration_audio)
+        raw = self._load_checkpoint(*checkpoint) if checkpoint is not None else None
+        if phase == "align" and raw is None:
+            raise AlignmentCheckpointUnavailable(
+                "Контрольная точка текста отсутствует или повреждена. Нужно повторить распознавание."
+            )
+        has_speech = raw is not None and any(s["text"].strip() for s in raw["segments"])
+        if phase == "recognize" and has_speech:
+            logger.info("Текст уже сохранён для выравнивания: %s", checkpoint[0].name)
+            return RecognitionCheckpoint(checkpoint[0].name)
+
+        t_step = time.time()
+        prior_processing = raw.get("duration_processing") if phase == "align" and raw is not None else 0
+        if not self._valid_seconds(prior_processing):
+            prior_processing = 0
+        duration_audio = raw.get("duration_audio") if raw is not None else None
+        reuse_timing = raw is not None and (
+            not has_speech
+            or (raw.get("stage") == "aligned" and (not config.diarize or config.num_speakers == 1))
+        )
+        audio = None
+        if reuse_timing and self._valid_seconds(duration_audio):
+            self._report(on_progress, Step.LOAD_AUDIO, 1.0, "Длительность записи восстановлена")
+        else:
+            self._report(on_progress, Step.LOAD_AUDIO, 0.0, "Загрузка аудио…")
+            audio = self._load_audio(input_path, config.cpu_thread_limit, should_stop)
+            duration_audio = len(audio) / 16_000
+            self._report(on_progress, Step.LOAD_AUDIO, 1.0,
+                         f"Аудио загружено ({duration_audio:.0f} с)")
+            logger.info("Шаг «загрузка аудио»: %.1f с (длительность аудио %.0f с)",
+                        time.time() - t_step, duration_audio)
 
         self._check_cancel(should_stop)
         t_step = time.time()
-        self._report(on_progress, Step.TRANSCRIBE, 0.0,
-                     f"Распознавание речи · {config.model_name}")
-        raw = self._load_checkpoint(*checkpoint) if checkpoint is not None else None
         if raw is not None:
             logger.info("Найден чекпоинт транскрибации — пропускаю распознавание")
-            self._report(on_progress, Step.TRANSCRIBE, 1.0,
-                         f"Восстановлен текст из контрольной точки · фрагментов: {len(raw['segments'])}")
+            if phase != "align":
+                self._report(on_progress, Step.TRANSCRIBE, 1.0,
+                             f"Восстановлен текст из контрольной точки · фрагментов: {len(raw['segments'])}")
         else:
+            self._report(on_progress, Step.TRANSCRIBE, 0.0,
+                         f"Распознавание речи · {config.model_name}")
             if duration_audio:
                 raw = self._transcribe(audio, config, on_progress, should_stop)
             else:
                 raw = {"language": config.language, "segments": []}
-            if checkpoint is not None and checkpoint == self._checkpoint_location(input_path, config):
-                self._save_checkpoint(*checkpoint, raw, config.language)
+            has_speech = any(s["text"].strip() for s in raw["segments"])
             self._report(on_progress, Step.TRANSCRIBE, 1.0,
                          f"Речь распознана · фрагментов: {len(raw['segments'])}")
+            if checkpoint is not None and checkpoint == self._checkpoint_location(input_path, config):
+                self._save_checkpoint(*checkpoint, raw, config.language, duration_audio=duration_audio,
+                                      duration_processing=time.monotonic() - t_start,
+                                      required=phase == "recognize" and has_speech)
+            elif phase == "recognize":
+                raise OSError("Не удалось сохранить текст: исходный файл недоступен или изменился.")
         logger.info("Шаг «транскрибация»: %.1f с, сегментов: %d | память: %s",
                     time.time() - t_step, len(raw["segments"]), _mem_line(include_gpu=config.device == "cuda"))
 
         self._check_cancel(should_stop)
-        if not any(segment["text"].strip() for segment in raw["segments"]):
+        if not has_speech:
             logger.info("Речь не обнаружена — выравнивание и диаризация пропущены")
             return TranscribeResult(
                 language=raw.get("language") or config.language,
                 duration_audio=duration_audio,
-                duration_processing=time.time() - t_start,
+                duration_processing=prior_processing + (time.monotonic() - t_start),
             )
+
+        if phase == "recognize":
+            return RecognitionCheckpoint(checkpoint[0].name)
 
         t_step = time.time()
         if raw.get("stage") == "aligned":
@@ -492,7 +545,9 @@ class TranscribeEngine:
             self._report(on_progress, Step.ALIGN, 0.0, "Выравнивание таймкодов…")
             aligned = self._align(audio, raw, config)
             if checkpoint is not None and checkpoint == self._checkpoint_location(input_path, config):
-                self._save_checkpoint(*checkpoint, aligned, config.language, stage="aligned")
+                self._save_checkpoint(*checkpoint, aligned, config.language, stage="aligned",
+                                      duration_audio=duration_audio,
+                                      duration_processing=prior_processing + (time.monotonic() - t_start))
         self._check_cancel(should_stop)
         self._report(on_progress, Step.ALIGN, 1.0, "Текст и таймкоды готовы")
         logger.info("Шаг «выравнивание»: %.1f с", time.time() - t_step)
@@ -505,12 +560,14 @@ class TranscribeEngine:
             if on_partial is not None:
                 # Materialize a separate set of segments before the pipeline annotates them.
                 partial = self._build_result(aligned, config.language, duration_audio)
-                partial.duration_processing = time.time() - t_start
+                partial.duration_processing = prior_processing + (time.monotonic() - t_start)
                 partial.diarization_pending = True
                 on_partial(partial)
             self._check_cancel(should_stop)
             t_step = time.time()
             try:
+                if phase == "align":
+                    self.prepare_phase("speakers")
                 aligned = self._diarize(audio, aligned, config, on_progress, should_stop)
                 self._check_cancel(should_stop)
                 n_speakers = len({s["speaker"] for s in aligned["segments"]
@@ -545,7 +602,7 @@ class TranscribeEngine:
         result = self._build_result(aligned, config.language, duration_audio)
         result.warnings = warnings
         result.diarization_pending = bool(config.diarize and warnings and not result.no_speech)
-        result.duration_processing = time.time() - t_start
+        result.duration_processing = prior_processing + (time.monotonic() - t_start)
         logger.info("Готово за %.1f с | память после: %s",
                     result.duration_processing, _mem_line(include_gpu=config.device == "cuda"))
         return result
@@ -792,6 +849,25 @@ class TranscribeEngine:
         logger.info("Диаризация · загрузка модели: %.2f с", time.perf_counter() - started)
         return self._diarizer
 
+    def prepare_phase(self, phase: str) -> bool:
+        """Retain the model used by this pass and release the other model families."""
+        if phase not in ("recognize", "align", "speakers"):
+            raise ValueError(f"Неизвестный этап обработки: {phase}")
+        released = False
+        if phase != "recognize" and self._whisper is not None:
+            self._release_whisper()
+            released = True
+        if phase != "align" and self._align_cache is not None:
+            self._release_align()
+            released = True
+        if phase != "speakers" and self._diarizer is not None:
+            self._release_diarizer()
+            released = True
+        if released:
+            self._free_vram()
+            logger.info("Выгружены модели других этапов перед %s", phase)
+        return released
+
     def unload(self):
         """Release every cached model and free GPU/CPU memory.
 
@@ -846,22 +922,35 @@ class TranscribeEngine:
         return CHECKPOINT_DIR / f"{input_path.stem}.{digest}.json", st.st_mtime_ns
 
     def _save_checkpoint(self, path: Path, source_mtime_ns: int, raw: dict, default_language: str,
-                         *, stage: str = "transcribed"):
+                         *, stage: str = "transcribed", duration_audio: float,
+                         duration_processing: float, required: bool = False):
         try:
             payload = {
                 "stage": stage,
                 "segments": raw.get("segments", []),
                 "language": raw.get("language", default_language),
                 "source_mtime_ns": source_mtime_ns,
+                "duration_audio": duration_audio,
+                "duration_processing": duration_processing,
             }
             atomic_write_json(path, payload)
         except (OSError, ValueError, TypeError) as exc:
+            if required:
+                if is_allocation_failure(exc):
+                    raise
+                raise OSError(f"Не удалось сохранить контрольную точку текста: {exc}") from exc
             logger.warning("Не удалось сохранить контрольную точку %s: %s", stage, exc)
+
+    @staticmethod
+    def _valid_seconds(value) -> bool:
+        return type(value) in (float, int) and 0 <= value <= sys.float_info.max
 
     def _load_checkpoint(self, path: Path, source_mtime_ns: int) -> Optional[dict]:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                if data.get("stage") not in (None, "transcribed", "aligned"):
+                    return None
                 snapshot_mtime = data.get("source_mtime_ns")
                 if snapshot_mtime is None:
                     if path.stat().st_mtime_ns < source_mtime_ns:
@@ -873,10 +962,9 @@ class TranscribeEngine:
                     isinstance(segment, dict) and isinstance(segment.get("text"), str)
                     for segment in segments
                 ):
-                    if data.get("stage") == "aligned" and any(
-                        not all(isinstance(seg.get(key), (int, float)) for key in ("start", "end"))
-                        for seg in segments
-                    ):
+                    if any(not (self._valid_seconds(seg.get("start")) and self._valid_seconds(seg.get("end"))
+                                and seg["end"] >= seg["start"])
+                           for seg in segments if seg["text"].strip() or data.get("stage") == "aligned"):
                         return None
                     return data
         except FileNotFoundError:

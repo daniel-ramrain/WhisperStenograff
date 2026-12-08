@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QBrush
 from PySide6.QtWidgets import (
-    QVBoxLayout, QHBoxLayout, QWidget, QTableWidget, QTableWidgetItem,
+    QComboBox, QVBoxLayout, QHBoxLayout, QWidget, QTableWidget, QTableWidgetItem,
     QAbstractItemDelegate, QAbstractItemView, QHeaderView, QLabel, QLineEdit,
     QPushButton, QInputDialog, QStackedWidget, QMenu, QSizePolicy,
 )
@@ -27,7 +27,7 @@ _EMPTY_HINT = (
     '<div style="text-align:center; color:#6c7086;">'
     '<span style="font-size:34px;">📝</span><br><br>'
     '<b style="font-size:15px;">Здесь появится транскрипт</b><br>'
-    '<span style="font-size:12px;">Добавьте файлы слева и нажмите «Запустить».<br>'
+    '<span style="font-size:12px;">Добавьте записи и нажмите «Транскрибировать».<br>'
     'Готовый текст можно редактировать, искать и слушать по фрагментам.</span></div>'
 )
 
@@ -96,13 +96,14 @@ class ResultEditor(QWidget):
         toolbar.addWidget(self._search, stretch=1)
         content_layout.addLayout(toolbar)
 
-        self._chips = QHBoxLayout()
-        self._chips.setContentsMargins(0, 0, 0, 0)
-        self._chips.setSpacing(6)
-        self._chips_container = QWidget()
-        self._chips_container.setLayout(self._chips)
-        toolbar.addWidget(self._chips_container)
-        self._all_speakers = QPushButton("Спикеры")
+        self._speaker_filter = QComboBox()
+        self._speaker_filter.setAccessibleName("Фильтр по спикеру")
+        self._speaker_filter.setMaximumWidth(185)
+        self._speaker_filter.setMinimumContentsLength(10)
+        self._speaker_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._speaker_filter.currentIndexChanged.connect(lambda _: self._apply_filter(self._search.text()))
+        toolbar.addWidget(self._speaker_filter)
+        self._all_speakers = QPushButton("Имена…")
         self._all_speakers.setToolTip("Выберите спикера для переименования")
         self._speaker_menu = QMenu(self._all_speakers)
         self._all_speakers.setMenu(self._speaker_menu)
@@ -138,6 +139,7 @@ class ResultEditor(QWidget):
             self.flush_edit()
         if source_path != self._source_path:
             self._search.clear()
+            self._speaker_filter.setCurrentIndex(0)
         self._source_path = source_path
         self._dirty = dirty
         # Ignore item changes while populating the widget. Own the list so a
@@ -145,7 +147,7 @@ class ResultEditor(QWidget):
         self._result = None
         segments = result.segments
         self._assign_colors(dict.fromkeys(seg.speaker for seg in segments))
-        self._rebuild_chips()
+        self._rebuild_speaker_options()
 
         self._table.setRowCount(len(segments))
         for row, seg in enumerate(segments):
@@ -155,7 +157,7 @@ class ResultEditor(QWidget):
             time_item.setToolTip("Нажмите, чтобы прослушать фрагмент")
             self._table.setItem(row, 0, time_item)
 
-            speaker_item = QTableWidgetItem(seg.speaker)
+            speaker_item = QTableWidgetItem("—" if seg.speaker in ("UNKNOWN", "") else seg.speaker)
             self._color_speaker_item(speaker_item, seg.speaker)
             self._table.setItem(row, 1, speaker_item)
 
@@ -199,7 +201,9 @@ class ResultEditor(QWidget):
         self._empty_hint.setTextFormat(Qt.TextFormat.PlainText if status else Qt.TextFormat.RichText)
         self._empty_hint.setText(status or _EMPTY_HINT)
         self._speaker_colors.clear()
-        self._clear_chips()
+        with QSignalBlocker(self._speaker_filter):
+            self._speaker_filter.clear()
+        self._speaker_menu.clear()
         self._highlight_row = -1
         self._search.clear()
         self._stack.setCurrentIndex(0)
@@ -211,9 +215,8 @@ class ResultEditor(QWidget):
     def _update_header(self):
         if self._result is None:
             return
-        details = "Речь не обнаружена" if self._result.no_speech else (
-            f"Реплик: {len(self._result.segments)} · Спикеров: {len(self._speaker_colors)}"
-        )
+        speakers = f"Спикеров: {len(self._speaker_colors)}" if self._speaker_colors else "Спикеры не размечены"
+        details = "Речь не обнаружена" if self._result.no_speech else f"Реплик: {len(self._result.segments)} · {speakers}"
         title = self._source_path.name if self._source_path else "Транскрипт"
         self._header.setText(" · ".join(part for part in (
             title, details, "Есть правки" if self._dirty else "",
@@ -244,6 +247,8 @@ class ResultEditor(QWidget):
         segment = self._result.segments[row]
         value = item.text()
         if item.column() == 1:
+            if value in ("—", ""):
+                value = "UNKNOWN"
             if value == segment.speaker:
                 return
             self._result.segments[row] = replace(segment, speaker=value)
@@ -262,7 +267,7 @@ class ResultEditor(QWidget):
             t = self._table.item(row, 0).text()
             sp = self._table.item(row, 1).text()
             txt = self._table.item(row, 2).text()
-            lines.append(f"[{t}] {sp}: {txt}")
+            lines.append(f"[{t}] {txt}" if sp in ("—", "", "UNKNOWN") else f"[{t}] {sp}: {txt}")
         return "\n".join(lines)
 
     # ------------------------------------------------------------ playback
@@ -300,63 +305,45 @@ class ResultEditor(QWidget):
     # ------------------------------------------------------------- search
     def _apply_filter(self, text: str):
         needle = text.strip().lower()
+        speaker = self._speaker_filter.currentData()
         for row in range(self._table.rowCount()):
-            if not needle:
-                self._table.setRowHidden(row, False)
-                continue
-            sp = self._table.item(row, 1).text().lower()
+            sp = self._table.item(row, 1).text()
             txt = self._table.item(row, 2).text().lower()
-            self._table.setRowHidden(row, needle not in sp and needle not in txt)
+            matches = not speaker or speaker == sp
+            self._table.setRowHidden(row, not matches or (needle not in sp.lower() and needle not in txt))
 
     # ------------------------------------------------------------- speakers
     def _assign_colors(self, speakers: Iterable[str]):
         self._speaker_colors.clear()
         for i, sp in enumerate(speakers):
-            self._speaker_colors[sp] = _SPEAKER_COLORS[i % len(_SPEAKER_COLORS)]
+            if sp and sp != "UNKNOWN":
+                self._speaker_colors[sp] = _SPEAKER_COLORS[i % len(_SPEAKER_COLORS)]
 
     def _color_speaker_item(self, item: QTableWidgetItem, speaker: str):
         color = self._speaker_colors.get(speaker)
         if color:
             item.setForeground(QBrush(QColor(color)))
 
-    def _clear_chips(self):
+    def _rebuild_speaker_options(self):
         self._speaker_menu.clear()
-        while self._chips.count():
-            child = self._chips.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
-
-    def _rebuild_chips(self):
-        self._clear_chips()
-        speakers = sorted(self._speaker_colors.keys())
+        speakers = sorted(self._speaker_colors)
+        previous = self._speaker_filter.currentData()
+        with QSignalBlocker(self._speaker_filter):
+            self._speaker_filter.clear()
+            self._speaker_filter.addItem("Все спикеры", None)
+            for name in speakers:
+                self._speaker_filter.addItem(name, name)
+            if previous in speakers:
+                self._speaker_filter.setCurrentIndex(self._speaker_filter.findData(previous))
         for sp in speakers:
             action = self._speaker_menu.addAction(sp.replace("&", "&&"))
             action.triggered.connect(lambda _=False, name=sp: self._rename_speaker(name))
-            chip = QPushButton(sp)
-            chip.setObjectName("speakerChip")
-            chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setToolTip("Переименовать спикера во всех репликах")
-            color = self._speaker_colors[sp]
-            chip.setStyleSheet(
-                f"QPushButton#speakerChip {{ background-color: {color}; color: #1e1e2e; "
-                f"border-radius: 10px; padding: 3px 12px; font-weight: 600; }}"
-            )
-            chip.clicked.connect(lambda _=False, name=sp: self._rename_speaker(name))
-            self._chips.addWidget(chip)
-        self._chips.addStretch()
-        self._all_speakers.setText(f"Спикеры ({len(speakers)})")
         self._fit_speaker_controls()
 
     def _fit_speaker_controls(self):
         show = bool(self._speaker_colors) and not self._preview
-        # Preserve a usable search field even with long names or many speakers.
-        use_menu = self._chips.sizeHint().width() + 170 > self.width()
-        self._chips_container.setVisible(show and not use_menu)
-        self._all_speakers.setVisible(show and use_menu)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._fit_speaker_controls()
+        self._speaker_filter.setVisible(show)
+        self._all_speakers.setVisible(show)
 
     def _refresh_speakers(self):
         speakers = dict.fromkeys(segment.speaker for segment in self._result.segments)
@@ -364,7 +351,8 @@ class ResultEditor(QWidget):
         with QSignalBlocker(self._table):
             for row, segment in enumerate(self._result.segments):
                 self._color_speaker_item(self._table.item(row, 1), segment.speaker)
-        self._rebuild_chips()
+        self._rebuild_speaker_options()
+        self._apply_filter(self._search.text())
 
     def _rename_speaker(self, old_name: str):
         result = self._result

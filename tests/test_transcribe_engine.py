@@ -5,12 +5,13 @@ They are marked xfail when resources are unavailable.
 """
 
 import gc
+import os
 import pytest
 from pathlib import Path
 
 from transcribe import TranscribeEngine, TranscribeConfig, Step
 
-TEST_MEDIA = Path(r"c:\Users\Danusha\Videos\Desktop\test.mp4")
+TEST_MEDIA = Path(os.environ.get("WHISPERSTENOGRAFF_TEST_MEDIA", r"c:\Users\Danusha\Videos\Desktop\test.mp4"))
 
 def _gpu_free_mb() -> float:
     import torch
@@ -23,9 +24,11 @@ def _gpu_free_mb() -> float:
 
 
 @pytest.fixture(autouse=True)
-def _clear_gpu():
+def _clear_gpu(monkeypatch, tmp_path):
     """Free GPU memory before and after each test."""
     import torch
+    import transcribe
+    monkeypatch.setattr(transcribe, "CHECKPOINT_DIR", tmp_path / "checkpoints")
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()

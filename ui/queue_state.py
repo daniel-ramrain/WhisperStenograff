@@ -37,6 +37,7 @@ class QueueCompletion:
     outputs: dict[str, tuple[Path, FileFingerprint]]
     no_speech: bool
     diarization_pending: bool = False
+    has_speaker_labels: bool | None = None
 
     @property
     def json_path(self) -> Path:
@@ -72,6 +73,9 @@ class QueueEntry:
     issue: QueueIssue | None = None
     auto_speakers: bool = False
     recognition_attempt: str | None = None
+    align_checkpoint: str | None = None
+    align_source: FileFingerprint | None = None
+    requested_speakers: bool = False
 
 
 def read_diarization_pending(payload: Mapping[str, object], *, no_speech: bool) -> bool:
@@ -122,7 +126,26 @@ def inspect_saved_result(
         raise ValueError("Экспортированный JSON не соответствует исходному файлу и статусу.")
     pending = read_diarization_pending(payload, no_speech=no_speech)
     intent = payload.get("auto_speakers")
-    return QueueCompletion(source_before, recorded_outputs, no_speech, pending), intent if isinstance(intent, bool) else None
+    completion = QueueCompletion(source_before, recorded_outputs, no_speech, pending, _has_labels(payload))
+    return completion, intent if isinstance(intent, bool) else None
+
+
+def _has_labels(payload: dict) -> bool:
+    for segment in payload["segments"]:
+        if not isinstance(segment, dict):
+            continue
+        text, label = segment.get("text"), segment.get("speaker")
+        if isinstance(text, str) and text.strip() and isinstance(label, str) and label.strip() not in ("", "UNKNOWN"):
+            return True
+    return False
+
+
+def read_speaker_labels(path: Path) -> bool:
+    """Index a legacy receipt once without retaining its transcript in the UI."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("segments"), list):
+        raise ValueError("Некорректная расшифровка")
+    return _has_labels(payload)
 
 
 def _entry_to_json(entry: QueueEntry) -> dict:
@@ -135,8 +158,12 @@ def _entry_to_json(entry: QueueEntry) -> dict:
             "no_speech": entry.completion.no_speech,
             "diarization_pending": entry.completion.diarization_pending,
         }
+        if entry.completion.has_speaker_labels is not None:
+            data["completion"]["has_speaker_labels"] = entry.completion.has_speaker_labels
         if entry.auto_speakers and not entry.completion.no_speech:
             data["auto_speakers"] = True
+        if entry.requested_speakers and not entry.completion.no_speech:
+            data["requested_speakers"] = True
         if entry.recognition_attempt:
             data["recognition_attempt"] = entry.recognition_attempt
     if entry.issue is not None:
@@ -145,6 +172,8 @@ def _entry_to_json(entry: QueueEntry) -> dict:
             "reason": entry.issue.reason,
             "deferred": entry.issue.deferred,
         }
+    if entry.align_checkpoint and entry.align_source is not None:
+        data["alignment"] = {"checkpoint": entry.align_checkpoint, "source": entry.align_source}
     return data
 
 
@@ -155,7 +184,8 @@ def atomic_write_json(path: Path, data: dict, *, indent: int | None = None) -> N
         path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=path.parent,
-            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+            # The final filename may already be near the Windows path limit.
+            prefix=".ws-", suffix=".tmp", delete=False,
         ) as temporary:
             temporary_path = Path(temporary.name)
             json.dump(data, temporary, ensure_ascii=False, indent=indent)
@@ -212,7 +242,8 @@ def _read_completion(raw) -> QueueCompletion | None:
         no_speech = raw["no_speech"]
         if "json" in outputs and isinstance(no_speech, bool):
             pending = read_diarization_pending(raw, no_speech=no_speech)
-            return QueueCompletion(source, outputs, no_speech, pending)
+            labels = raw.get("has_speaker_labels")
+            return QueueCompletion(source, outputs, no_speech, pending, labels if isinstance(labels, bool) else None)
     except (AttributeError, KeyError, TypeError, ValueError):
         pass
     return None
@@ -232,6 +263,17 @@ def _read_issue(raw: object) -> QueueIssue | None:
     except (KeyError, TypeError, ValueError):
         return None
     return QueueIssue(source, reason, deferred)
+
+
+def _read_alignment(raw: object) -> tuple[str | None, FileFingerprint | None]:
+    if isinstance(raw, dict):
+        name = raw.get("checkpoint")
+        if isinstance(name, str) and name.endswith(".json") and Path(name).name == name:
+            try:
+                return name, _read_fingerprint(raw["source"])
+            except (KeyError, TypeError, ValueError):
+                pass
+    return None, None
 
 
 def load_queue() -> list[QueueEntry]:
@@ -260,5 +302,8 @@ def load_queue() -> list[QueueEntry]:
                 _read_issue(raw.get("issue")),
                 raw.get("auto_speakers") is True and completion is not None and not completion.no_speech,
                 attempt if completion and isinstance(attempt, str) and re.fullmatch(r"[a-f0-9]{32}", attempt) else None,
+                *_read_alignment(raw.get("alignment")),
+                requested_speakers=raw.get("requested_speakers") is True and completion is not None
+                    and not completion.no_speech,
             ))
     return entries

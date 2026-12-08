@@ -200,4 +200,4 @@ def relocate_entry(entry: queue_state.QueueEntry, destination: Path, *, edited=N
         export_json(edited, target, source_path=destination)
     new_receipt = queue_state.record_completion(destination, stamp, {"json": target}, no_speech=edited.no_speech)
     return queue_state.QueueEntry(destination, new_receipt, auto_speakers=entry.auto_speakers,
-                                  recognition_attempt=entry.recognition_attempt)
+                                  recognition_attempt=entry.recognition_attempt, requested_speakers=entry.requested_speakers)

@@ -13,6 +13,10 @@ def test_note_below_player_tracks_selected_recording_and_edits(window, tmp_path)
     queue.add_paths([first, second], animate=False)
     queue.select_file(0)
     assert not window._note_preview.isVisible()
+    assert not window._note_btn.isVisible()
+    window._include_note.setChecked(True)
+    assert window._note_btn.isVisible()
+    window._note_btn.click()
     long_note = "<проект> " + "контекст встречи " * 200
     window._save_note(first, long_note)
     QApplication.processEvents()
@@ -21,8 +25,8 @@ def test_note_below_player_tracks_selected_recording_and_edits(window, tmp_path)
     layout = window._audio.layout()
     assert layout.itemAt(layout.count() - 1).widget() is window._note_preview
     assert preview.toPlainText() == long_note
-    assert preview.isReadOnly() and preview.verticalScrollBar().maximum() > 0
-    assert preview.height() <= 4 * preview.fontMetrics().lineSpacing() + 1
+    assert not preview.isReadOnly() and preview.verticalScrollBar().maximum() > 0
+    assert preview.height() <= 80
     preview.verticalScrollBar().setValue(preview.verticalScrollBar().maximum())
     window._update_record_actions()
     assert preview.verticalScrollBar().value() > 0
@@ -30,13 +34,13 @@ def test_note_below_player_tracks_selected_recording_and_edits(window, tmp_path)
     queue.select_file(1)
     assert not window._note_preview.isVisible() and not preview.toPlainText()
     window._note_btn.click()
-    assert window._intake._note.isVisible() and window._intake_scope == second
-    window._intake._note.setText("Для портфолио")
-    window._intake._note.textEdited.emit("Для портфолио")
-    window._show_workspace()
+    assert window._pages.currentWidget() == window._workspace_page
+    preview.setPlainText("Для портфолио")
+    window._flush_workspace_note()
     QApplication.processEvents()
     assert preview.toPlainText() == "Для портфолио" and window._note_preview.isVisible()
-    assert preview.height() < 3 * preview.fontMetrics().lineSpacing()
+    window._include_note.setChecked(False)
+    assert window._note_btn.isHidden() and window._note_preview.isHidden()
     queue.select_file(0)
     assert preview.toPlainText() == long_note and preview.verticalScrollBar().value() == 0
 
@@ -50,8 +54,11 @@ def test_note_remains_available_when_multimedia_is_missing(no_playback, window, 
     source = media(tmp_path, "audio.wav")
     window._file_queue.add_paths([source], animate=False)
     window._file_queue.select_file(0)
+    window._include_note.setChecked(True)
+    window._note_btn.click()
     window._save_note(source, "Проверка инструкции")
     assert not window._audio.available and window._note_preview.isVisible()
     assert window._record_detail.toPlainText() == "Проверка инструкции"
     window._save_note(source, "")
+    window._note_btn.click()
     assert not window._note_preview.isVisible()

@@ -83,7 +83,10 @@ def test_only_content_changes_mark_the_editor_dirty(editor, sample_result, monke
     editor._rename_speaker("SPEAKER_00")
     assert edits.count() == 2
     assert editor.get_edited_result().speakers == ["Anna", "SPEAKER_01"]
-    assert editor._chips.count() == 3  # Two speaker buttons and the layout stretch.
+    assert editor._speaker_filter.count() == 3  # All speakers and the two names.
+    editor._speaker_filter.setCurrentIndex(editor._speaker_filter.findData("Anna"))
+    assert not editor._table.isRowHidden(0)
+    assert editor._table.isRowHidden(1)
 
     editor.set_dirty(False)
     assert "Есть правки" not in editor._header.text()

@@ -13,7 +13,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from transcribe import (
-    Step, TranscribeConfig, TranscribeEngine, TranscribeResult,
+    AlignmentCheckpointUnavailable, RecognitionCheckpoint, Step, TranscribeConfig, TranscribeEngine, TranscribeResult,
     TranscriptionCancelled, WhisperBatchMemoryError, describe_error, is_allocation_failure, is_memory_error,
 )
 
@@ -35,6 +35,8 @@ class TranscribeWorker(QThread):
     file_started = Signal(int, str)
     file_finished = Signal(int, TranscribeResult, object)
     partial_result = Signal(int, TranscribeResult, object)
+    checkpoint_ready = Signal(int, str, object)
+    checkpoint_unavailable = Signal(int, str, object)
     batch_changed = Signal(int, int, int)
     file_error = Signal(int, str)
     file_memory_error = Signal(int, str, object)
@@ -160,9 +162,15 @@ class TranscribeWorker(QThread):
                         result = self._run_speaker_job(engine, file_path, self._speaker_job)
                     else:
                         result = self._run_with_oom_retry(engine, file_path, idx, source_before)
-                        if self._defer_speakers and not result.no_speech:
+                        if isinstance(result, TranscribeResult) and self._defer_speakers and not result.no_speech:
                             result = dataclasses.replace(result, diarization_pending=True)
-                    self.file_finished.emit(idx, result, source_before)
+                    if isinstance(result, RecognitionCheckpoint):
+                        self.checkpoint_ready.emit(idx, result.name, source_before)
+                    else:
+                        self.file_finished.emit(idx, result, source_before)
+                except AlignmentCheckpointUnavailable as exc:
+                    logger.warning("Выравнивание %s отложено: %s", file_path.name, exc)
+                    self.checkpoint_unavailable.emit(idx, str(exc), source_before)
                 except TranscriptionCancelled:
                     reason = self._memory_stop_reason
                     if reason is None:
@@ -254,7 +262,7 @@ class TranscribeWorker(QThread):
         )
 
     def _run_with_oom_retry(self, engine: TranscribeEngine, file_path: Path,
-                            index: int, source_before) -> TranscribeResult:
+                            index: int, source_before) -> TranscribeResult | RecognitionCheckpoint:
         """Decrease only the current file's batch until it fits or reaches one."""
         config = self._config
         callbacks = {

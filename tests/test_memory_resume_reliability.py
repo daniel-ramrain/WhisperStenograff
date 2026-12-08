@@ -10,7 +10,7 @@ def test_stable_short_recording_resumes_while_larger_one_fluctuates(window, tmp_
     w = window
     w._file_queue.add_paths([long, short])
     free = [1.0]
-    configure_memory_admission(w, monkeypatch, [10800, 2], free)
+    configure_memory_admission(w, monkeypatch, [21600, 2], free)
     calls = []
 
     class Engine:
@@ -34,7 +34,7 @@ def test_first_blocked_poll_releases_idle_models_then_rechecks(window, tmp_path,
     w = window
     w._file_queue.add_paths([long, short])
     free = [4.25]
-    configure_memory_admission(w, monkeypatch, [10800, 2], free)
+    configure_memory_admission(w, monkeypatch, [21600, 2], free)
     calls = []
 
     class Engine:
@@ -109,7 +109,7 @@ def test_many_files_check_one_shared_profile_and_only_necessary_batch_sizes(wind
     admitted, deferred = w._memory_candidate(list(range(len(paths))))
     assert admitted is None and len(deferred) == len(paths)
     assert configs == paths[:1]
-    assert set(budgets) == {1, 32} and len(budgets) <= 3 * len(paths)
+    assert budgets == [1] * len(paths)
 
 
 def test_missing_gpu_counter_at_oom_recovers_only_after_gpu_headroom_returns(window, tmp_path, monkeypatch):

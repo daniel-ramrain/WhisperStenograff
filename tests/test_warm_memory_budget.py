@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from ui.hardware import MemoryInfo, assess_config, ram_reserve_gb
+from ui.hardware import MemoryInfo, assess_config, format_wait_budget, plan_recording, ram_reserve_gb
 
 
 CPU = {"device": "cpu", "model": "large-v3", "compute_type": "int8",
@@ -46,6 +46,43 @@ def test_cpu_warm_weights_leave_batch_audio_and_reserve():
     assert 0 < warm.ram.needed_gb < cold.ram.needed_gb
     assert warm.ram.reserve_gb == ram_reserve_gb(32)
     assert long.ram.needed_gb - warm.ram.needed_gb == pytest.approx((7200 - 5) * 96_000 / 1e9)
+
+
+@pytest.mark.parametrize("phase,required,unrelated", [
+    ("recognize", "whisper", {"align", "diarize"}),
+    ("align", "align", {"whisper", "diarize"}),
+])
+def test_staged_estimate_only_credits_required_models_actually_resident(phase, required, unrelated):
+    profile = {**CPU, "resource_phase": phase}
+    memory = MemoryInfo(False, ram_total_gb=16, ram_free_gb=2.3)
+    cold = assess_config(profile, memory, longest_seconds=90, suggest=False)
+    other = assess_config(profile, memory, longest_seconds=90, resident_models=unrelated, suggest=False)
+    warm = assess_config(profile, memory, longest_seconds=90, resident_models={required}, suggest=False)
+    assert not cold.fits and other == cold and warm.fits
+    assert cold.ram.reserve_gb == warm.ram.reserve_gb == 1.6
+
+
+@pytest.mark.parametrize("defer, count, mark_later, needed", [
+    (True, None, True, 1.95), (False, None, False, 3.55), (True, 1, False, 1.95),
+])
+def test_resuming_alignment_preserves_speaker_policy_and_ignores_asr_batch(defer, count, mark_later, needed):
+    profile = {**CPU, "resource_phase": "align", "diarize": True, "auto_batch": True,
+               "batch_size": 32, "defer_speakers_on_memory": defer, "num_speakers": count}
+    memory = MemoryInfo(False, ram_total_gb=16, ram_free_gb=4.0)
+    plan = plan_recording(profile, memory)
+    assert plan.estimate.ram.needed_gb == pytest.approx(needed)
+    assert (plan.batch == 32) == (needed < 2.4)
+    assert plan.settings["batch_size"] == 32 and plan.settings["diarize"] == (not mark_later)
+    assert bool(plan.settings.get("speakers_deferred")) == mark_later
+    message = format_wait_budget(plan.estimate, {**plan.settings, "_batch_one": plan.estimate})
+    assert "Для выравнивания таймкодов" in message and "batch" not in message
+
+
+def test_alignment_then_speakers_budgets_for_reloaded_diarizer():
+    profile = {**CPU, "resource_phase": "align", "diarize": True, "defer_speakers_on_memory": False}
+    memory = MemoryInfo(False, ram_total_gb=16, ram_free_gb=3.0)
+    plan = plan_recording(profile, memory, resident_models={"whisper", "align", "diarize"})
+    assert plan.batch is None and plan.estimate.ram.needed_gb == pytest.approx(2.3)
 
 
 def test_cuda_warm_weights_only_reduce_vram_budget():

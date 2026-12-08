@@ -12,7 +12,7 @@ from uuid import uuid4
 from itertools import count
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, QByteArray
+from PySide6.QtCore import Qt, QSignalBlocker, QThread, QTimer, QUrl, QByteArray
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from transcribe import TranscribeConfig, TranscribeResult, TranscribeEngine, overall_progress
 from ui.file_queue import FileQueuePanel, FileStatus
+from ui.queue_commands import QueueCommands, choose_speaker_settings, recordings
 from ui.log_panel import LogPanel
 from ui.collapsible import CollapsibleSection
 from ui.progress_card import ProgressCard
@@ -42,8 +43,8 @@ from ui.exporters import export_txt, export_srt, export_docx, export_json, load_
 from ui import queue_state
 from ui import result_versions
 from ui import diagnostics
-from ui.hardware import (get_memory_info, assess_config, format_memory_summary, ram_reserve_gb,
-                         plan_recording, whisper_size_gb)
+from ui.hardware import (get_memory_info, memory_for_display, assess_config, format_memory_summary, ram_reserve_gb,
+                         RecordingPlan, plan_recording, whisper_size_gb)
 from ui.toast import SuccessToast
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ _MEMORY_RESUME_INTERVAL_MS = 2500
 _MEMORY_RESUME_SAMPLES = 3
 _MAX_MEMORY_FAILURES_PER_PASS = 2
 _MIN_MEMORY_RECOVERY_GB = 0.25
+_ALIGNMENT_GROUP_SIZE = 4
 _GPU_PROBE_WAIT = "Ожидаю связи с видеокартой для проверки памяти"
 _FINISHED_STATUSES = (FileStatus.DONE, FileStatus.TEXT_READY, FileStatus.NO_SPEECH)
 _RETRY_STATUSES = (FileStatus.ERROR, FileStatus.DEFERRED)
@@ -125,12 +127,18 @@ class MainWindow(QMainWindow):
         self._active_path: Path | None = None
         self._active_index: int = -1
         self._run_paths: set[Path] | None = None
+        # Scheduler work is consumed as it finishes; these sets keep the original
+        # objectives visible through pauses, deferred speaker passes and completion.
+        self._batch_text: set[Path] = set()
+        self._batch_speakers: set[Path] = set()
+        self._batch_labelled: set[Path] = set()
         self._accept_new_files = True
         self._active_source: queue_state.FileFingerprint | None = None
         self._deferred_active_path: Path | None = None
         self._resume_first_path: Path | None = None
         self._low_ram_samples = 0
         self._memory_deferrals: dict[Path, int] = {}
+        self._lost_checkpoints: set[Path] = set()
         self._oom_baselines: dict[Path, dict[str, float | None]] = {}
         self._last_running_memory = None
         self._memory_resume_candidate: Path | None = None
@@ -146,13 +154,16 @@ class MainWindow(QMainWindow):
         self._restored_paths: set[Path] = set()
         self._preview: tuple[Path, TranscribeResult] | None = None
         self._force_once: Path | None = None
-        self._admitted_batches: dict[Path, int] = {}
-        self._text_first: set[Path] = set()
+        self._admitted_plans: dict[Path, RecordingPlan] = {}
+        self._last_resource_phase: str | None = None
+        self._priority_path: Path | None = None
+        self._active_step: str | None = None
         self._auto_speaker_active = False
         self._active_text_first = False
         self._active_defer_allowed = False
         self._active_archive = False
         self._active_config = None
+        self._active_wants_speakers = False
 
         # Idle timer that frees the cached models after inactivity.
         self._idle_timer = QTimer(self)
@@ -187,6 +198,7 @@ class MainWindow(QMainWindow):
         self._workspace_splitter.setStretchFactor(1, 1)
         self._workspace_splitter.setSizes([380, 880])
         root.addWidget(self._workspace_tools)
+        root.addWidget(self._commands)
         root.addWidget(self._workspace_splitter, stretch=1)
         root.addWidget(self._log_section)
         self._restore_splitter_state()
@@ -199,7 +211,8 @@ class MainWindow(QMainWindow):
         self._file_queue.files_changed.connect(self._on_files_changed)
         self._file_queue.file_selected.connect(self._on_file_selected)
         self._file_queue.selection_changed.connect(self._update_speaker_controls)
-        self._file_queue.checked_changed.connect(self._update_retry_btn)
+        self._file_queue.checked_changed.connect(self._on_checked_scope)
+        self._file_queue.filter_changed.connect(self._on_filtered_scope)
         self._file_queue.priority_requested.connect(self._on_process_next)
         self._file_queue.confirm_removal = self._can_remove_queue_entries
         self._file_queue.prune_requested.connect(self._prune_ready)
@@ -217,8 +230,8 @@ class MainWindow(QMainWindow):
         self._intake.settings_changed.connect(self._change_settings)
         self._intake.note_changed.connect(self._save_note)
         self._intake.token_requested.connect(lambda: self._on_open_settings(focus_token=True))
+        self._intake.application_settings_requested.connect(self._on_open_settings)
         self._intake.note_location_requested.connect(self._open_notes_folder)
-        self._file_queue.all_settings_requested.connect(lambda: self._open_intake(None))
         self._file_queue.durations_changed.connect(self._refresh_durations)
         self._file_queue.row_activated.connect(self._activate_queue_row)
 
@@ -227,12 +240,20 @@ class MainWindow(QMainWindow):
         self._apply_saved_config()
         self._success_toast = SuccessToast(self)
         entries = queue_state.load_queue()
+        self._unindexed_speakers = [entry.path.resolve() for entry in entries if entry.completion
+                                    and not entry.completion.no_speech and entry.completion.has_speaker_labels is None]
+        self._speaker_index_timer = QTimer(self)
+        self._speaker_index_timer.setInterval(0)
+        self._speaker_index_timer.timeout.connect(self._index_legacy_speakers)
         self._queue_entries = {entry.path.resolve(): entry for entry in entries}
         if entries:
             self._file_queue.add_paths([entry.path for entry in entries], animate=False)
             self._refresh_completed()
+            self._update_queue_summary()
             self._restored_paths.update(self._file_queue.files)
         self._open_intake(None)
+        if self._unindexed_speakers:
+            self._speaker_index_timer.start()
         if not entries:
             self._queue_toggle.setChecked(False)
 
@@ -266,12 +287,18 @@ class MainWindow(QMainWindow):
         self._editor_cells = {
             path: cell for path, cell in self._editor_cells.items() if path in self._queue_entries
         }
+        if self._priority_path not in self._queue_entries:
+            self._priority_path = None
         if self._open_path is not None and self._open_path not in self._queue_entries:
             self._open_path = None
             self._audio.set_source(None)
             self._show_file_status("")
         if added:
             self._refresh_completed(added, persist=False)
+        for tracked in (self._batch_text, self._batch_speakers, self._batch_labelled):
+            tracked.intersection_update(files)
+        if self._run_paths is not None and self._accept_new_files:
+            self._track_batch(added)
         if not files:
             self._stop_memory_resume()
             self._memory_deferrals.clear()
@@ -355,7 +382,8 @@ class MainWindow(QMainWindow):
             effective = self._saved_editor_result(path, completion.source) or completion
         if effective.no_speech:
             return FileStatus.NO_SPEECH
-        return FileStatus.TEXT_READY if effective.diarization_pending else FileStatus.DONE
+        entry = self._queue_entries.get(path)
+        return FileStatus.TEXT_READY if effective.diarization_pending or (entry and entry.requested_speakers) else FileStatus.DONE
 
     def _record_saved_result(self, index: int, path: Path, completion: queue_state.QueueCompletion,
                              *, auto_speakers: bool | None = None, preserve_attempt: bool = False) -> bool:
@@ -365,9 +393,13 @@ class MainWindow(QMainWindow):
                                  and previous.completion.source == completion.source)
         auto_speakers = auto_speakers and completion.diarization_pending and not completion.no_speech
         attempt = previous.recognition_attempt if preserve_attempt and previous else None
-        issue = previous.issue if attempt else None
-        self._queue_entries[path] = queue_state.QueueEntry(path, completion, issue, auto_speakers, attempt)
-        self._set_speaker_stage(path, "queued" if auto_speakers else None)
+        if attempt:
+            self._queue_entries[path] = replace(previous, completion=completion, auto_speakers=auto_speakers)
+        else:
+            requested = bool(preserve_attempt and previous and previous.requested_speakers and not completion.no_speech)
+            self._queue_entries[path] = queue_state.QueueEntry(path, completion, auto_speakers=auto_speakers,
+                                                                requested_speakers=requested)
+        self._set_speaker_stage(path, "queued" if self._needs_speaker_pass(path) else None)
         self._pending_completions.add(path)
         if not attempt:
             self._set_file_status(index, FileStatus.UNSAVED)
@@ -382,6 +414,10 @@ class MainWindow(QMainWindow):
             completion = entry.completion
             if path in self._pending_completions:
                 continue
+            if entry.align_checkpoint:
+                # The marker includes intent written before recognition. Only a
+                # matching checkpoint on disk makes this an alignment job.
+                self._refresh_stage_label(path, index)
             if completion is not None and not path.exists():
                 self._set_file_status(index, FileStatus.ERROR, reason="Исходный файл перемещён или недоступен.")
                 continue
@@ -402,7 +438,7 @@ class MainWindow(QMainWindow):
                         except (OSError, ValueError, TypeError) as exc:
                             logger.warning("Не удалось перенести сохранённые правки %s: %s", path.name, exc)
                 self._file_queue.set_status(index, self._completed_status(path, completion))
-                if entry.auto_speakers:
+                if self._needs_speaker_pass(path):
                     self._set_speaker_stage(path, self._speaker_stages.get(path, "queued"))
                 continue
             stamp = queue_state.file_fingerprint(path)
@@ -421,8 +457,11 @@ class MainWindow(QMainWindow):
                     if intent is None:
                         intent = bool(entry.auto_speakers and completion and completion.source == stamp)
                     auto = recovered.diarization_pending and intent
-                    self._queue_entries[path] = queue_state.QueueEntry(path, recovered, auto_speakers=auto)
-                    self._set_speaker_stage(path, "queued" if auto else None)
+                    requested = bool(entry.requested_speakers and completion and completion.source == stamp
+                                     and not recovered.no_speech and not recovered.has_speaker_labels)
+                    self._queue_entries[path] = queue_state.QueueEntry(path, recovered, auto_speakers=auto,
+                                                                        requested_speakers=requested)
+                    self._set_speaker_stage(path, "queued" if auto or requested else None)
                     self._pending_completions.add(path)
                     self._set_file_status(index, FileStatus.UNSAVED)
                     changed = True
@@ -449,9 +488,26 @@ class MainWindow(QMainWindow):
         self._update_retry_btn()
         self._update_speaker_controls()
 
-    def _set_speaker_stage(self, path: Path, stage: str | None):
-        stages = {"queued": "спикеры в очереди", "waiting": "спикеры ждут памяти",
+    def _awaits_alignment(self, path: Path, config: TranscribeConfig | None = None) -> bool:
+        entry = self._queue_entries.get(path)
+        if not entry or not entry.align_checkpoint or entry.align_source != queue_state.file_fingerprint(path):
+            return False
+        location = TranscribeEngine._checkpoint_location(path, config or self._build_config(path))
+        return bool(location and location[0].name == entry.align_checkpoint and location[0].is_file())
+
+    def _refresh_stage_label(self, path: Path, index: int):
+        labels = {"queued": "спикеры в очереди", "waiting": "спикеры ждут памяти",
                   "running": "идёт разметка спикеров", "retry": "разметку можно повторить"}
+        label = labels.get(self._speaker_stages.get(path), "")
+        entry = self._queue_entries.get(path)
+        if not label and entry and entry.completion and self._file_queue.statuses[index] == FileStatus.DONE:
+            label = "спикеры размечены" if entry.completion.has_speaker_labels else "без разметки спикеров"
+
+        if not label and self._awaits_alignment(path):
+            label = "речь распознана · ждёт выравнивания"
+        self._file_queue.set_stage_label(index, label)
+
+    def _set_speaker_stage(self, path: Path, stage: str | None):
         changed = self._speaker_stages.get(path) != stage
         if stage is None:
             self._speaker_stages.pop(path, None)
@@ -459,7 +515,7 @@ class MainWindow(QMainWindow):
             self._speaker_stages[path] = stage
         files = self._file_queue.files
         if path in files:
-            self._file_queue.set_speaker_status(files.index(path), stages[stage] if stage else "")
+            self._refresh_stage_label(path, files.index(path))
             if changed:
                 self._update_queue_summary()
 
@@ -495,7 +551,7 @@ class MainWindow(QMainWindow):
         indices = []
         for i, (path, status) in enumerate(zip(self._file_queue.files, self._file_queue.statuses)):
             entry = self._queue_entries[path]
-            if (status in _FINISHED_STATUSES and entry.completion and not entry.auto_speakers and not entry.recognition_attempt
+            if (status in _FINISHED_STATUSES and entry.completion and not self._needs_speaker_pass(path) and not entry.recognition_attempt
                     and path != self._active_path and path not in self._dirty_paths
                     and path not in (self._speaker_jobs or {}) and (not checked_only or path in marked)):
                 indices.append(i)
@@ -537,24 +593,6 @@ class MainWindow(QMainWindow):
         self._locate_btn.hide()
         layout.addWidget(self._locate_btn)
 
-        self._start_btn = QPushButton("Запустить очередь")
-        self._start_btn.setObjectName("startBtn")
-        self._start_btn.clicked.connect(self._on_start)
-        layout.addWidget(self._start_btn)
-
-        retry_actions = QVBoxLayout()
-        self._retry_selected_btn = QPushButton("Запустить отмеченные")
-        self._retry_selected_btn.setToolTip("Запустить отмеченные ожидающие и отложенные записи, а также записи с ошибкой")
-        self._retry_selected_btn.clicked.connect(self._on_retry_selected)
-        self._retry_selected_btn.hide()
-        retry_actions.addWidget(self._retry_selected_btn)
-        self._retry_btn = QPushButton("Повторить сбои")
-        self._retry_btn.setToolTip("Повторить все записи с ошибкой или отложенные из-за памяти")
-        self._retry_btn.clicked.connect(self._on_retry_failed)
-        self._retry_btn.hide()
-        retry_actions.addWidget(self._retry_btn)
-        layout.addLayout(retry_actions)
-
         self._retry_queue_save_btn = QPushButton("Повторить сохранение очереди")
         self._retry_queue_save_btn.clicked.connect(self._save_queue)
         self._retry_queue_save_btn.setVisible(False)
@@ -585,26 +623,47 @@ class MainWindow(QMainWindow):
         self._resume_btn = QPushButton("Продолжить очередь")
         self._resume_btn.clicked.connect(self._on_start)
         self._resume_btn.hide()
-        toolbar.addWidget(self._resume_btn)
+
         toolbar.addStretch()
         self._settings_btn = QPushButton("Настройки приложения")
         self._settings_btn.clicked.connect(self._on_open_settings)
         toolbar.addWidget(self._settings_btn)
 
+        self._commands = QueueCommands()
+        self._commands.scope.currentIndexChanged.connect(self._refresh_commands)
+        self._commands.text_only.triggered.connect(lambda: self._set_command_result(False))
+        self._commands.with_speakers.triggered.connect(lambda: self._set_command_result(True))
+        self._commands.edit_speakers.triggered.connect(self._open_speaker_options)
+        self._commands.one_speaker.triggered.connect(lambda: self._run_scoped_speakers(single_speaker=True))
+        self._start_btn = self._commands.transcribe
+        self._start_btn.clicked.connect(self._transcribe_scope)
+        self._rediarize_btn = self._commands.speakers
+        self._rediarize_btn.clicked.connect(self._run_scoped_speakers)
+        self._retry_btn = QPushButton()
+        self._retry_btn.clicked.connect(self._retry_manual_errors)
         self._progress_card = ProgressCard()
+        live_controls = QHBoxLayout()
+        live_controls.addWidget(self._progress_card._after_file_btn)
+        live_controls.addWidget(self._progress_card._cancel_btn)
+        self._progress_card.set_external_controls(True)
+        live_controls.addWidget(self._resume_btn)
+        self._commands.controls.addLayout(live_controls)
+        self._commands.controls.addWidget(self._retry_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._commands.controls.addStretch()
         layout.addWidget(self._progress_card)
         actions = QHBoxLayout()
         self._params_btn = QPushButton("Параметры записи")
         self._params_btn.setCheckable(True)
         self._params_btn.clicked.connect(self._update_record_actions)
         self._note_btn = QPushButton("Добавить примечание")
+        self._note_btn.setCheckable(True)
         self._note_btn.clicked.connect(self._open_recording_note)
-        self._record_caption = QLabel("Расшифровка")
+        self._record_caption = QLabel("Открытая запись")
+        self._record_caption.setTextFormat(Qt.TextFormat.PlainText)
+        self._record_caption.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._record_caption.setObjectName("heading")
-        actions.addWidget(self._record_caption)
-        actions.addStretch()
-        for button in (self._params_btn, self._note_btn):
-            actions.addWidget(button)
+        actions.addWidget(self._record_caption, stretch=1)
+        actions.addWidget(self._params_btn)
         layout.addLayout(actions)
         self._result_editor = ResultEditor()
         self._audio = AudioPlayer()
@@ -636,17 +695,18 @@ class MainWindow(QMainWindow):
         preview_layout = QVBoxLayout(self._note_preview)
         preview_layout.setContentsMargins(0, 0, 0, 0)
         preview_layout.setSpacing(2)
-        note_label = QLabel("Примечание к записи")
-        note_label.setObjectName("subtext")
-        preview_layout.addWidget(note_label)
+        note_layout.addWidget(self._note_btn)
         self._record_detail = QTextEdit()
-        self._record_detail.setReadOnly(True)
+        self._record_detail.setPlaceholderText("Примечание к этой записи")
         self._record_detail.setAcceptRichText(False)
-        self._record_detail.setFrameShape(QFrame.Shape.NoFrame)
-        self._record_detail.setAccessibleName(note_label.text())
-        self._record_detail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._record_detail.document().setDocumentMargin(0)
-        self._record_detail.document().documentLayout().documentSizeChanged.connect(self._fit_note_preview)
+        self._record_detail.setAccessibleName("Примечание к записи")
+        self._record_detail.setFixedHeight(64)
+        self._record_detail.textChanged.connect(self._note_edited)
+        self._note_timer = QTimer(self)
+        self._note_timer.setSingleShot(True)
+        self._note_timer.setInterval(450)
+        self._note_timer.timeout.connect(self._flush_workspace_note)
+        self._pending_note = None
         self._shown_note = (None, "")
         preview_layout.addWidget(self._record_detail)
         self._note_preview.hide()
@@ -670,21 +730,13 @@ class MainWindow(QMainWindow):
         self._record_stack.addWidget(options_page)
         layout.addWidget(self._record_stack, stretch=1)
 
-        speaker_actions = QHBoxLayout()
-        speaker_actions.addStretch()
-        self._rediarize_btn = QPushButton("Разделить по спикерам")
-        self._rediarize_btn.clicked.connect(self._on_rediarize)
-        self._one_speaker_btn = QPushButton("Один спикер")
-        self._one_speaker_btn.clicked.connect(lambda: self._start_speaker_pass(single_speaker=True))
-        speaker_actions.addWidget(self._rediarize_btn)
-        speaker_actions.addWidget(self._one_speaker_btn)
-        layout.addLayout(speaker_actions)
         self._export_bar = self._build_export_bar()
         layout.addWidget(self._export_bar)
 
         self._log_panel = LogPanel()
-        self._log_section = CollapsibleSection("Журнал", self._log_panel, collapsed=False)
-        clear_log = QPushButton("Очистить окно журнала")
+        self._log_section = CollapsibleSection("Журнал", self._log_panel, collapsed=True)
+        clear_log = QPushButton("Очистить")
+        clear_log.setStyleSheet("padding: 2px 6px; font-size: 11px;")
         clear_log.setToolTip("Скрыть прежние строки. Диагностика на диске и готовые расшифровки сохранятся.")
         clear_log.clicked.connect(self._log_panel.clear)
         self._log_section.add_header_action(clear_log)
@@ -707,9 +759,7 @@ class MainWindow(QMainWindow):
         formats = QHBoxLayout()
         formats.setSpacing(8)
         bar_layout.addLayout(formats)
-        layout = QHBoxLayout()
-        layout.setSpacing(8)
-        bar_layout.addLayout(layout)
+        layout = formats
 
         self._format_checks: dict[str, QCheckBox] = {}
         for fmt in ("txt", "srt", "docx", "json"):
@@ -718,15 +768,18 @@ class MainWindow(QMainWindow):
             self._format_checks[fmt] = cb
             formats.addWidget(cb)
 
-        self._include_note = QCheckBox("Включить примечание")
+        self._include_note = QCheckBox("Включить примечания")
+        self._include_note.toggled.connect(self._update_record_actions)
         self._include_note.setToolTip("Добавить примечание каждой экспортируемой записи в её TXT, DOCX и JSON")
         formats.addWidget(self._include_note)
         formats.addStretch(1)
-        layout.addStretch(1)
-        self._copy_btn = QPushButton("Копировать")
+        editor_actions = QHBoxLayout()
+        editor_actions.addWidget(QLabel("Текст записи"))
+        self._copy_btn = QPushButton("Копировать текст")
         self._copy_btn.setEnabled(False)
         self._copy_btn.clicked.connect(self._on_copy)
-        layout.addWidget(self._copy_btn)
+        editor_actions.addWidget(self._copy_btn)
+        editor_actions.addStretch()
 
         self._diag_btn = QPushButton("Диагностика")
         self._diag_btn.setToolTip("Собрать логи и сведения о системе в zip "
@@ -740,7 +793,8 @@ class MainWindow(QMainWindow):
         self._save_result_btn = QPushButton("Сохранить правки")
         self._save_result_btn.setEnabled(False)
         self._save_result_btn.clicked.connect(self._on_save_result)
-        layout.addWidget(self._save_result_btn)
+        editor_actions.addWidget(self._save_result_btn)
+        self._result_editor.layout().insertLayout(0, editor_actions)
 
         self._editor_exportable = False
         self._batch_export = None
@@ -753,7 +807,7 @@ class MainWindow(QMainWindow):
         self._export_all_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self._export_all_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         menu = QMenu(self._export_all_btn)
-        self._export_current_action = menu.addAction("Экспортировать открытую запись", self._on_export_all)
+        self._export_current_action = menu.addAction("Экспортировать эту запись", self._on_export_all)
         self._export_ready_action = menu.addAction("Экспортировать все готовые", self._on_export_ready)
         self._export_all_btn.setMenu(menu)
         self._export_all_btn.setEnabled(False)
@@ -810,13 +864,18 @@ class MainWindow(QMainWindow):
             text_ready=entry is not None and entry.completion is not None,
             speakers_pending=scope is not None and self._needs_speaker_pass(scope),
             recognition_pending=bool(entry and entry.recognition_attempt),
+            alignment_pending=bool(entry and self._awaits_alignment(scope)),
+            start_count=sum(1 for path, status in zip(self._file_queue.files, self._file_queue.statuses)
+                            if status in (FileStatus.PENDING, FileStatus.DEFERRED) or self._needs_speaker_pass(path)),
         )
 
     def _open_intake(self, path: Path | None):
+        self._flush_workspace_note()
         self._remember_open_result()
         self._pages.setCurrentWidget(self._intake)
         self._workspace_tools.hide()
-        self._log_section.hide()
+        self._commands.hide()
+        self._log_section.show()
         self._open_scope(path)
         self._update_start_btn()
         self._update_retry_btn()
@@ -830,7 +889,9 @@ class MainWindow(QMainWindow):
         self._sync_intake()
 
     def _activate_queue_row(self, index: int):
-        if self._pages.currentWidget() is self._intake:
+        if self._pages.currentWidget() is not self._intake:
+            self._commands.scope.setCurrentIndex(self._commands.scope.findData("open"))
+        else:
             path = self._file_queue.files[index]
             if self._intake_scope != path:
                 self._open_scope(path)
@@ -847,6 +908,7 @@ class MainWindow(QMainWindow):
         self._restored_paths.clear()
         self._pages.setCurrentWidget(self._workspace_page)
         self._workspace_tools.show()
+        self._commands.show()
         self._log_section.show()
         self._update_start_btn()
         self._update_retry_btn()
@@ -894,6 +956,9 @@ class MainWindow(QMainWindow):
         else:
             self._file_estimates.pop(path, None)
             self._oom_baselines.pop(path, None)
+        for index, file in enumerate(self._file_queue.files):
+            if (path is None or file == path) and self._queue_entries[file].align_checkpoint:
+                self._refresh_stage_label(file, index)
 
     def _open_notes_folder(self):
         folder = recordings_dir()
@@ -905,13 +970,21 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def _open_recording_note(self):
-        if self._open_path is not None:
-            self._open_intake(self._open_path)
-            self._intake.focus_note()
+        self._note_preview.setVisible(self._include_note.isChecked() and self._note_btn.isChecked())
+        if self._note_preview.isVisible():
+            self._record_detail.setFocus()
 
-    def _fit_note_preview(self, document_size):
-        line_height = self._record_detail.fontMetrics().lineSpacing()
-        self._record_detail.setFixedHeight(min(document_size.toSize().height() + 1, 4 * line_height + 1))
+    def _note_edited(self):
+        if self._open_path is not None:
+            self._pending_note = (self._open_path, self._record_detail.toPlainText())
+            self._note_timer.start()
+
+    def _flush_workspace_note(self):
+        self._note_timer.stop()
+        if self._pending_note is not None:
+            path, note = self._pending_note
+            self._pending_note = None
+            self._save_note(path, note)
 
     def _on_open_versions(self):
         path = self._open_path
@@ -941,15 +1014,14 @@ class MainWindow(QMainWindow):
         elif self._preview and self._preview[0] == path:
             self._record_caption.setText("Текст и таймкоды готовы · определяем спикеров")
         else:
-            self._record_caption.setText("Расшифровка")
+            self._record_caption.setText(path.name if path else "Открытая запись")
         self._record_stack.setCurrentIndex(2 if show_options else 1 if issue else 0)
         editor_visible = not issue and not show_options
         ready_count = self._update_export_controls()
         self._export_bar.setVisible(editor_visible or bool(ready_count))
         self._copy_btn.setVisible(editor_visible)
         self._save_result_btn.setVisible(editor_visible)
-        self._one_speaker_btn.setVisible(editor_visible)
-        self._rediarize_btn.setVisible(editor_visible)
+
         try:
             settings = self._effective_settings(path) if path else {}
         except (ValueError, OSError):
@@ -978,10 +1050,16 @@ class MainWindow(QMainWindow):
             except (OSError, ValueError):
                 detail = "Не удалось прочитать карточку записи."
         if self._shown_note != (path, detail):
+            if self._shown_note[0] != path:
+                self._note_btn.setChecked(False)
             self._shown_note = (path, detail)
-            self._record_detail.setPlainText(detail)
-            self._note_preview.setVisible(bool(detail))
-            self._note_btn.setText("Изменить примечание" if detail else "Добавить примечание")
+            if self._pending_note is None and self._record_detail.toPlainText() != detail:
+                with QSignalBlocker(self._record_detail):
+                    self._record_detail.setPlainText(detail)
+        self._note_btn.setText("Примечание ▾" if detail or self._note_btn.isChecked() else "Добавить примечание")
+        show_note = bool(entry and editor_visible and self._include_note.isChecked())
+        self._note_btn.setVisible(show_note)
+        self._note_preview.setVisible(show_note and self._note_btn.isChecked())
         self._include_note.setEnabled(entry is not None or bool(ready_count))
 
     def _edit_record_options(self, changes: dict):
@@ -1021,6 +1099,10 @@ class MainWindow(QMainWindow):
         self._metadata.pop(new, None)
         if self._run_paths is not None and old in self._run_paths:
             self._run_paths.add(new)
+        for tracked in (self._batch_text, self._batch_speakers, self._batch_labelled):
+            if old in tracked:
+                tracked.remove(old)
+                tracked.add(new)
         if old in self._memory_deferrals:
             self._memory_deferrals[new] = self._memory_deferrals.pop(old)
         if self._resume_first_path == old:
@@ -1077,10 +1159,31 @@ class MainWindow(QMainWindow):
         self._force_once = self._file_queue.files[indices[0]] if force else None
         self._start_pass(indices, include_new=path is None)
 
-    def _selected_speaker_jobs(self) -> dict[Path, queue_state.QueueCompletion]:
-        selected = set(self._file_queue.selected_paths())
-        if not selected and self._open_path is not None:
-            selected.add(self._open_path)
+    def _index_legacy_speakers(self):
+        # Older receipts don't say whether the editor has any named speakers.
+        # Read one transcript per event-loop turn, without retaining its segments.
+        path = self._unindexed_speakers.pop()
+        entry = self._queue_entries.get(path)
+        receipt = entry.completion if entry else None
+        if receipt and receipt.has_speaker_labels is None and receipt.has_current_transcript(path):
+            canonical = queue_state.existing_saved_result_path(path, receipt.source)
+            source = canonical if canonical.is_file() else receipt.json_path
+            try:
+                has_labels = queue_state.read_speaker_labels(source)
+            except (OSError, ValueError) as exc:
+                logger.warning("Не удалось проверить метки спикеров %s: %s", path.name, exc)
+            else:
+                self._queue_entries[path] = replace(entry, completion=replace(receipt, has_speaker_labels=has_labels))
+        if not self._unindexed_speakers:
+            self._speaker_index_timer.stop()
+            self._save_queue()
+
+    def _selected_speaker_jobs(self, paths: list[Path] | None = None) -> dict[Path, queue_state.QueueCompletion]:
+        if paths is None:
+            paths = self._file_queue.selected_paths()
+            if not paths and self._open_path is not None:
+                paths = [self._open_path]
+        selected = set(paths)
         return {
             path: entry.completion for path, entry in self._queue_entries.items()
             if path in selected and entry.completion is not None and not entry.completion.no_speech
@@ -1088,14 +1191,62 @@ class MainWindow(QMainWindow):
         }
 
     def _update_speaker_controls(self):
-        jobs = self._selected_speaker_jobs()
-        enabled = self._worker is None and not self._queue_unsaved and bool(jobs)
-        caption = ("Разметить спикеров заново" if jobs and all(not job.diarization_pending for job in jobs.values())
-                   else "Распознать спикеров")
-        self._rediarize_btn.setText(f"{caption} ({len(jobs)})" if len(jobs) > 1 else caption)
-        self._rediarize_btn.setToolTip("Распознать спикеров по готовым таймкодам. Текст и ручные правки сохранятся.")
-        self._rediarize_btn.setEnabled(enabled)
-        self._one_speaker_btn.setEnabled(enabled)
+        eligible = set()
+        for path, status in zip(self._file_queue.files, self._file_queue.statuses):
+            entry = self._queue_entries.get(path)
+            receipt = entry.completion if entry else None
+            if (status in (FileStatus.DONE, FileStatus.TEXT_READY) and receipt and not receipt.no_speech
+                    and not entry.recognition_attempt and (receipt.diarization_pending or receipt.has_speaker_labels is False)):
+                eligible.add(path)
+        scheduled = {path for path in self._run_paths or () if self._needs_speaker_pass(path)}
+        self._file_queue.set_speaker_candidates(eligible, scheduled)
+        self._refresh_commands()
+
+    def _speaker_request_block(self) -> str:
+        if self._queue_unsaved:
+            return "Сначала повторите сохранение очереди"
+        if self._close_after_queue:
+            return "Приложение завершает работу"
+        if self._speaker_jobs is not None:
+            return "Доступно после текущего отдельного прохода разметки"
+        if self._worker and self._worker.stop_requested and not self._worker.pause_after_current:
+            return "Доступно после остановки текущей записи"
+        return ""
+
+    def _start_visible_speakers(self, paths: list[Path]):
+        if self._speaker_request_block():
+            return
+        jobs = self._selected_speaker_jobs(paths)
+        if not jobs:
+            return
+        log_ui_action("queue.recognize_speakers", scope="selected", count=len(jobs))
+        self._show_workspace()
+        self._remember_open_result()
+        indices = []
+        for index, path in enumerate(self._file_queue.files):
+            receipt = jobs.get(path)
+            if not receipt or not receipt.has_current_transcript(path):
+                continue
+            entry = self._queue_entries[path]
+            self._queue_entries[path] = replace(entry, requested_speakers=True)
+            self._set_speaker_stage(path, "queued")
+            self._set_file_status(index, FileStatus.TEXT_READY)
+            indices.append(index)
+        if not indices:
+            self._toast("Исходники или готовые расшифровки недоступны")
+            return
+        if not self._save_queue():
+            return
+        if self._run_paths is not None and (self._worker is not None or self._queue_paused):
+            self._run_paths.update(self._file_queue.files[i] for i in indices)
+            self._track_batch((self._file_queue.files[i] for i in indices), speakers_only=True)
+            self._update_queue_summary()
+            self._update_speaker_controls()
+            self._toast(f"Разметка добавлена в текущую очередь: {len(indices)}")
+            return
+        self._queue_errors.clear()
+        self._queue_warnings.clear()
+        self._start_pass(indices, include_new=False)
 
     def _build_config(self, path: Path | None = None, *, settings: dict | None = None) -> TranscribeConfig:
         cfg = self._effective_settings(path) if settings is None else settings
@@ -1151,9 +1302,10 @@ class MainWindow(QMainWindow):
         self._queue_errors.clear()
         self._log_panel.clear()
         self._progress_card.reset()
-        self._start_pass(indices, include_new=self._accept_new_files if self._queue_paused else True)
+        self._start_pass(indices, include_new=self._accept_new_files if self._queue_paused else True,
+                         resume=self._queue_paused)
 
-    def _start_pass(self, indices: list[int], *, include_new: bool = True):
+    def _start_pass(self, indices: list[int], *, include_new: bool = True, resume: bool = False):
         if self._queue_unsaved or self._worker is not None:
             return
         files = self._file_queue.files
@@ -1163,10 +1315,15 @@ class MainWindow(QMainWindow):
 
         self._stop_memory_resume()
         statuses = self._file_queue.statuses
+        self._lost_checkpoints.clear()
+        self._last_resource_phase = None
+        self._admitted_plans.clear()
         self._memory_deferrals = {files[i]: 0 for i in indices if statuses[i] == FileStatus.DEFERRED}
         self._oom_baselines.clear()
         self._preflight_wait_requested = False
         self._run_paths = {files[i] for i in indices}
+        self._track_batch(self._run_paths, reset=not resume)
+        self._update_queue_summary()
         log_ui_action("queue.start", count=len(indices), queue_size=len(files))
         self._accept_new_files = include_new
         self._idle_timer.stop()
@@ -1201,8 +1358,7 @@ class MainWindow(QMainWindow):
         if self._force_once in files and files.index(self._force_once) in indices:
             index = files.index(self._force_once)
             self._force_once = None
-            self._admitted_batches.pop(files[index], None)
-            self._text_first.discard(files[index])
+            self._admitted_plans.pop(files[index], None)
             log_ui_action("memory.attempt_anyway", count=1)
             return index
         index, deferred = self._memory_candidate(indices)
@@ -1234,7 +1390,18 @@ class MainWindow(QMainWindow):
         admitted = None
         readings = {}
         previous_settings = None
-        for index in sorted(indices, key=lambda i: self._needs_speaker_pass(files[i])):
+        checkpoints = {files[i] for i in indices if self._queue_entries[files[i]].align_checkpoint}
+        drain = len(checkpoints) >= _ALIGNMENT_GROUP_SIZE or self._last_resource_phase != "recognize"
+
+        def order(index):
+            path = files[index]
+            if path == self._priority_path:
+                return -1
+            if self._needs_speaker_pass(path):
+                return 2
+            return 0 if (path in checkpoints) == drain else 1
+
+        for index in sorted(indices, key=order):
             path = files[index]
             auto_job = self._needs_speaker_pass(path)
             speakers_only = diarize_only or auto_job
@@ -1243,9 +1410,10 @@ class MainWindow(QMainWindow):
                 # Most recordings inherit the same profile. This config is only
                 # used for estimating memory; _start_file builds the file's own
                 # config (including its recognition attempt) at dispatch.
-                if settings != previous_settings:
+                attempt = self._queue_entries[path].recognition_attempt
+                if attempt or settings != previous_settings:
                     config = self._build_config(path, settings=settings)
-                    previous_settings = settings
+                    previous_settings = None if attempt else settings
             except (OSError, ValueError) as exc:
                 reason = f"Невозможно прочитать параметры записи: {exc}"
                 if auto_job and not diarize_only:
@@ -1261,6 +1429,10 @@ class MainWindow(QMainWindow):
                 admitted = index
                 break
             gpu = not settings.get("background_cpu") and settings["device"] == "cuda"
+            phase = "speakers" if speakers_only else "align" if self._awaits_alignment(path, config) else None
+            prepare = getattr(self._engine, "prepare_phase", None)
+            if phase and prepare and prepare(phase):
+                readings.clear()
             if gpu not in readings:
                 readings[gpu] = get_memory_info(include_gpu=gpu)
             mem = readings[gpu]
@@ -1280,12 +1452,15 @@ class MainWindow(QMainWindow):
                     errors.append((index, reason))
                 continue
             plan, unknown = self._plan_file(index, path, config, settings, mem, speakers_only)
+            if plan.settings.get("resource_phase") == "recognize" and prepare and prepare("recognize"):
+                readings.clear()
+                mem = readings[gpu] = get_memory_info(include_gpu=gpu)
+                plan, unknown = self._plan_file(index, path, replace(config, resource_phase="recognize"),
+                                                settings, mem, speakers_only)
             rec = plan.estimate
-            self._text_first.discard(path)
+            self._admitted_plans.pop(path, None)
             if plan.batch is not None:
-                self._admitted_batches[path] = plan.batch
-                if plan.settings.get("speakers_deferred"):
-                    self._text_first.add(path)
+                self._admitted_plans[path] = plan
                 admitted = index
                 break
             if not unknown:
@@ -1303,6 +1478,8 @@ class MainWindow(QMainWindow):
 
     def _plan_file(self, index, path, config, settings, memory, speakers_only):
         cfg = self._memory_config(config, diarize_only=speakers_only)
+        if not speakers_only and self._awaits_alignment(path, config):
+            cfg["resource_phase"] = "align"
         cfg["auto_batch"] = settings.get("auto_batch", settings.get("retry_smaller_batch", False))
         cfg["defer_speakers_on_memory"] = settings.get("defer_speakers_on_memory", True)
         resident = self._engine.cached_models(config) if self._engine is not None else frozenset()
@@ -1310,18 +1487,20 @@ class MainWindow(QMainWindow):
         options = dict(longest_seconds=duration, unknown_files=unknown, resident_models=resident)
         plan = plan_recording(cfg, memory, **options)
         display = {**plan.settings, "_memory": memory}
-        if not cfg["auto_batch"] and not speakers_only and cfg["batch_size"] > 1:
+        uses_whisper = not speakers_only and plan.settings.get("resource_phase") != "align"
+        if not cfg["auto_batch"] and uses_whisper and cfg["batch_size"] > 1:
             display["_batch_one"] = assess_config({**plan.settings, "batch_size": 1}, memory,
                                                   suggest=False, **options)
-        self._file_estimates[path] = (plan.estimate, whisper_size_gb(cfg["model"], cfg["compute_type"]), display)
+        size = whisper_size_gb(cfg["model"], cfg["compute_type"]) if uses_whisper else None
+        self._file_estimates[path] = (plan.estimate, size, display)
         if self._open_path == path:
             self._update_record_actions()
         return plan, unknown
 
     def _needs_speaker_pass(self, path: Path) -> bool:
         entry = self._queue_entries.get(path)
-        return bool(entry and entry.auto_speakers and not entry.recognition_attempt
-                    and entry.completion and entry.completion.diarization_pending)
+        return bool(entry and not entry.recognition_attempt and entry.completion and not entry.completion.no_speech
+                    and (entry.requested_speakers or entry.auto_speakers and entry.completion.diarization_pending))
 
     def _skip_auto_speakers(self, index: int, reason: str):
         path = self._file_queue.files[index]
@@ -1354,11 +1533,30 @@ class MainWindow(QMainWindow):
                 self._on_file_error(self._active_index, error)
             self._on_queue_finished()
             return
-        batch = self._admitted_batches.pop(path, requested.batch_size)
-        self._active_text_first = not speaker_job and path in self._text_first
-        self._text_first.discard(path)
+        plan = self._admitted_plans.pop(path, None)
+        batch = plan.batch if plan and plan.batch is not None else requested.batch_size
+        phase = plan.settings.get("resource_phase") if plan else None
+        if speaker_job:
+            phase = "speakers"
+        elif not plan and self._awaits_alignment(path, requested):
+            phase = "align"
+        self._last_resource_phase = phase
+        if self._priority_path == path:
+            self._priority_path = None
+        self._active_step = None
+        self._active_wants_speakers = requested.diarize and not settings.get("archive_mode", False)
+        if path in self._batch_text and not speaker_job:
+            if self._active_wants_speakers:
+                self._batch_speakers.add(path)
+            else:
+                self._batch_speakers.discard(path)
         self._active_defer_allowed = bool(requested.diarize and settings.get("defer_speakers_on_memory", True))
-        config = replace(requested, batch_size=batch, diarize=requested.diarize and not self._active_text_first)
+        self._active_text_first = bool(not speaker_job and phase != "recognize" and (
+            plan.settings.get("speakers_deferred") if plan else
+            phase == "align" and self._active_defer_allowed and requested.num_speakers != 1
+        ))
+        config = replace(requested, resource_phase=phase, batch_size=batch,
+                         diarize=requested.diarize and not self._active_text_first)
         self._active_config = config
         self._active_archive = bool(settings.get("archive_mode"))
         self._run_output_dir = config.output_dir.resolve()
@@ -1368,6 +1566,9 @@ class MainWindow(QMainWindow):
         self._last_running_memory = None
         self._deferred_active_path = None
         self._low_ram_samples = 0
+        if config.resource_phase == "recognize" and not self._arm_alignment_checkpoint(path, config):
+            self._on_queue_finished()
+            return
         self._worker = TranscribeWorker(self)
         if speaker_job and self._speaker_jobs is not None:
             del self._speaker_jobs[path]
@@ -1380,7 +1581,11 @@ class MainWindow(QMainWindow):
             retry_smaller_batch=settings.get("auto_batch", settings.get("retry_smaller_batch")) is True,
             preview_results=True,
         )
-        self._progress_card.start_run(speaker_only=speaker_job is not None, archive_mode=archive)
+        self._progress_card.start_run(speaker_only=speaker_job is not None,
+                                      archive_mode=archive or not config.diarize, resource_phase=phase)
+        if phase in ("recognize", "align"):
+            logger.info("Экономный проход · %s · %s",
+                        "распознавание речи" if phase == "recognize" else "выравнивание сохранённой речи", path.name)
         log_ui_action("record.start", status="started", device=config.device, model=config.model_name,
                       precision=config.compute_type, requested_batch=requested.batch_size,
                       effective_batch=batch, resumed=automatic)
@@ -1394,6 +1599,8 @@ class MainWindow(QMainWindow):
         self._worker.progress.connect(self._on_progress)
         self._worker.file_started.connect(self._on_worker_started)
         self._worker.file_finished.connect(self._persist_worker_result)
+        self._worker.checkpoint_ready.connect(self._on_checkpoint_ready)
+        self._worker.checkpoint_unavailable.connect(self._on_checkpoint_unavailable)
         self._worker.partial_result.connect(self._on_partial_result)
         self._worker.batch_changed.connect(self._on_batch_changed)
         self._worker.file_error.connect(self._persist_worker_error)
@@ -1446,6 +1653,7 @@ class MainWindow(QMainWindow):
             return
         index = files.index(path)
         if index in waiting and self._file_queue.statuses[index] == FileStatus.PENDING:
+            self._priority_path = path
             self._file_queue.move_before(path, files[waiting[0]])
 
     def _on_rediarize(self):
@@ -1479,7 +1687,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Не удалось сохранить прежнюю версию", str(exc))
             return
         index = self._file_queue.files.index(path)
-        self._queue_entries[path] = replace(entry, issue=None, auto_speakers=False, recognition_attempt=uuid4().hex)
+        self._queue_entries[path] = replace(entry, issue=None, auto_speakers=False, requested_speakers=False,
+                                            recognition_attempt=uuid4().hex)
         self._set_speaker_stage(path, None)
         self._set_file_status(index, FileStatus.PENDING)
         if self._save_queue():
@@ -1489,6 +1698,7 @@ class MainWindow(QMainWindow):
                 # An explicit additional job belongs to this pass. Keep the existing
                 # memory recovery counters and respect a manually paused queue.
                 self._run_paths.add(path)
+                self._track_batch([path])
                 self._update_start_btn()
                 self._update_scheduling_controls()
                 self._toast("Повторное распознавание добавлено в текущую очередь")
@@ -1497,29 +1707,34 @@ class MainWindow(QMainWindow):
                 self._queue_warnings.clear()
                 self._start_pass([index], include_new=False)
 
-    def _start_speaker_pass(self, *, single_speaker: bool = False):
-        if self._worker is not None or self._queue_unsaved:
+    def _start_speaker_pass(self, *, single_speaker: bool = False, paths: list[Path] | None = None):
+        if self._speaker_request_block():
             return
-        selected = self._selected_speaker_jobs()
+        selected = self._selected_speaker_jobs(paths)
         if not selected:
             self._toast("Выберите записи с готовым текстом")
             return
-        indices = [i for i, path in enumerate(self._file_queue.files) if path in selected]
-        self._cancel_memory_resume("Запущена разметка спикеров")
-        self._idle_timer.stop()
-        index = indices[0] if single_speaker else self._next_speaker_file(indices)
-        if index is None:
-            self._idle_timer.start(_IDLE_UNLOAD_MS)
+        # A requested re-run is a speaker job even when the previous labels are
+        # still present. Persist its intent before admission or a memory wait.
+        if not single_speaker:
+            self._start_visible_speakers(list(selected))
             return
+        if self._worker is not None:
+            return
+        indices = [i for i, path in enumerate(self._file_queue.files) if path in selected]
+        index = indices[0]
 
+        # A manual, model-free assignment may finish while another file is waiting.
+        # Its existing timer ignores the running worker and can resume the rest.
+        self._idle_timer.stop()
         self._remember_open_result()
         self._speaker_jobs = {path: SpeakerJob(completion, single_speaker) for path, completion in selected.items()}
+        self._track_batch(selected, speakers_only=True, reset=not self._queue_paused)
         self._speakers_saved = 0
         self._queue_errors.clear()
         self._queue_warnings.clear()
         self._progress_card.reset()
-        task = "Назначить одного спикера" if single_speaker else "Разделить по спикерам"
-        logger.info("%s: выбранных записей с готовым текстом — %d", task, len(selected))
+        logger.info("Назначить одного спикера: выбранных записей с готовым текстом — %d", len(selected))
         self._start_file(self._file_queue.files[index])
 
     def _checked_retry_indices(self) -> list[int]:
@@ -1550,13 +1765,15 @@ class MainWindow(QMainWindow):
             for i in indices:
                 path = files[i]
                 entry = self._queue_entries[path]
-                self._queue_entries[path] = (replace(entry, issue=None) if entry.recognition_attempt
+                self._queue_entries[path] = (replace(entry, issue=None) if entry.recognition_attempt or entry.align_checkpoint
                                              else queue_state.QueueEntry(path))
                 self._memory_deferrals.pop(path, None)
                 self._oom_baselines.pop(path, None)
                 if self._run_paths is not None:
                     self._run_paths.add(path)
             self._file_queue.reset_to_pending(indices)
+            self._track_batch(files[i] for i in indices)
+            self._update_queue_summary()
             self._save_queue()
             self._update_record_actions()
             self._toast(f"Поставлено в очередь: {len(indices)}")
@@ -1573,6 +1790,7 @@ class MainWindow(QMainWindow):
             "model": config.model_name, "device": config.device,
             "compute_type": config.compute_type, "batch_size": config.batch_size,
             "diarize": config.diarize, "diarize_only": diarize_only, "num_speakers": config.num_speakers,
+            "resource_phase": config.resource_phase,
         }
 
     def _next_speaker_file(self, indices: list[int]) -> int | None:
@@ -1582,6 +1800,7 @@ class MainWindow(QMainWindow):
             self._toast(message)
             logger.info("Проверка разметки: %s", message)
             for skipped, reason in deferred:
+                self._set_speaker_stage(self._file_queue.files[skipped], "retry")
                 logger.info("Разметка отложена для %s: %s", self._file_queue.files[skipped].name, reason)
         return index
 
@@ -1801,13 +2020,21 @@ class MainWindow(QMainWindow):
             self._update_scheduling_controls()
 
     def _display_memory(self, cfg, mem):
-        size = whisper_size_gb(cfg.model_name, cfg.compute_type)
         values = self._memory_config(cfg, diarize_only=self._speaker_jobs is not None or self._auto_speaker_active)
+        size = (None if values["diarize_only"] or cfg.resource_phase == "align"
+                else whisper_size_gb(cfg.model_name, cfg.compute_type))
         duration, unknown = self._file_queue.duration_stats([self._active_index])
         resident = self._engine.cached_models(cfg) if self._engine is not None else frozenset()
         estimate = assess_config(values, mem, longest_seconds=duration, unknown_files=unknown,
                                  resident_models=resident, suggest=False)
-        self._progress_card.set_memory(estimate, size, mem, unknown_duration=bool(unknown))
+        display = memory_for_display(mem) if cfg.device == "cpu" else mem
+        initial = self._file_estimates.get(self._active_path)
+        # A retry may have lowered the batch since admission.
+        same_settings = initial and all(initial[2].get(k) == values.get(k)
+                                        for k in ("batch_size", "model", "device", "compute_type",
+                                                  "diarize_only", "resource_phase"))
+        self._progress_card.set_profile(values, display, admission=initial[0] if same_settings else None)
+        self._progress_card.set_memory(estimate, size, display, unknown_duration=bool(unknown))
 
     def _on_batch_changed(self, _index: int, old: int, new: int):
         self._progress_card.set_batch_notice(old, new)
@@ -1830,18 +2057,24 @@ class MainWindow(QMainWindow):
         self._record_caption.setText("Текст и таймкоды готовы · определяем спикеров")
 
     def _on_progress(self, step_name: str, progress: float, msg: str):
+        if self._active_step != step_name and self._active_index >= 0:
+            requested = self._active_wants_speakers
+            self._file_queue.set_processing_step(self._active_index, step_name, requested)
+        self._active_step = step_name
         if self._speaker_jobs is not None or self._auto_speaker_active:
             overall = progress if step_name == "diarize" else 0.0
+        elif self._active_config:
+            overall = overall_progress(step_name, progress, steps=self._progress_card.active_steps)
         else:
             overall = overall_progress(step_name, progress)
-            if self._active_archive or self._active_text_first:
-                overall = min(1.0, overall / overall_progress("align", 1.0))
         eta = None
         if step_name != "diarize" and self._speaker_jobs is None and overall > 0.02:
             elapsed = time.time() - self._file_start_time
             eta = max(0.0, elapsed / overall - elapsed)
         self._progress_card.set_overall(int(overall * 100), eta)
         label = (msg or None) if step_name == "diarize" else _STEP_LABELS.get(step_name, msg)
+        if self._active_config and step_name == "align" and self._active_config.resource_phase == "align":
+            label = "Выравниваю таймкоды сохранённой речи"
         self._progress_card.set_stage(step_name, label)
         if self._active_index >= 0:
             self._file_queue.set_progress(self._active_index, overall)
@@ -1856,8 +2089,61 @@ class MainWindow(QMainWindow):
             self._set_speaker_stage(self._active_path, "running")
         else:
             self._set_file_status(index, FileStatus.PROCESSING)
+            if self._active_config and self._active_config.resource_phase == "align":
+                self._file_queue.set_stage_label(index, "выравнивание таймкодов")
         total = len(self._file_queue.files)
         self._progress_card.set_file(filename, index, total)
+
+    def _arm_alignment_checkpoint(self, path: Path, config: TranscribeConfig) -> bool:
+        # Persist intent before starting ASR. A crash between the atomic
+        # checkpoint write and its Qt signal can then resume directly at align.
+        location = TranscribeEngine._checkpoint_location(path, config)
+        stamp = self._active_source
+        if stamp is None or location is None or location[1] != stamp[1] or queue_state.file_fingerprint(path) != stamp:
+            self._on_file_error(self._active_index, "Исходная запись изменилась или недоступна.")
+            return False
+        entry = self._queue_entries[path]
+        self._queue_entries[path] = replace(entry, align_checkpoint=location[0].name, align_source=stamp)
+        return self._save_queue()
+
+    def _on_checkpoint_ready(self, _worker_index: int, name: str, stamp: queue_state.FileFingerprint | None):
+        worker = self._worker
+        try:
+            path = self._active_path
+            entry = self._queue_entries[path]
+            if (stamp is None or stamp != entry.align_source or entry.align_checkpoint != name
+                    or not self._awaits_alignment(path, self._active_config)):
+                self._on_file_error(self._active_index, "Не удалось подтвердить сохранение распознанной речи.")
+                return
+            self._queue_entries[path] = replace(entry, issue=None)
+            self._memory_deferrals.pop(path, None)
+            self._oom_baselines.pop(path, None)
+            self._set_file_status(self._active_index, FileStatus.PENDING)
+            self._refresh_stage_label(path, self._active_index)
+            self._save_queue()
+            logger.info("Речь распознана, осталось выравнивание: %s", path.name)
+        finally:
+            if worker is not None:
+                worker.acknowledge_result()
+
+    def _on_checkpoint_unavailable(self, _worker_index: int, reason: str, stamp: queue_state.FileFingerprint | None):
+        worker = self._worker
+        try:
+            path = self._active_path
+            entry = self._queue_entries[path]
+            self._queue_entries[path] = replace(entry, issue=None, align_checkpoint=None, align_source=None)
+            self._refresh_stage_label(path, self._active_index)
+            if path in self._lost_checkpoints or stamp is None or queue_state.file_fingerprint(path) != stamp:
+                self._on_file_error(self._active_index, reason)
+                return
+            self._lost_checkpoints.add(path)
+            self._set_file_status(self._active_index, FileStatus.PENDING)
+            self._save_queue()
+            logger.warning("Нельзя продолжить выравнивание %s. Повторно проверим ресурсы для распознавания: %s",
+                           path.name, reason)
+        finally:
+            if worker is not None:
+                worker.acknowledge_result()
 
     def _persist_worker_result(self, _worker_index: int, result: TranscribeResult,
                                source_before: queue_state.FileFingerprint | None):
@@ -1908,6 +2194,8 @@ class MainWindow(QMainWindow):
             self._result_editor.flush_edit()
         self._accept_finished_result(index, path, result, saved=True)
         auto_speakers = self._active_text_first and completion.diarization_pending
+        if completion.has_speaker_labels and not completion.diarization_pending and path in self._batch_speakers:
+            self._batch_labelled.add(path)
         queued = self._record_saved_result(index, path, completion, auto_speakers=auto_speakers)
         if self._open_path == path:
             self._save_result_btn.setEnabled(path in self._dirty_paths)
@@ -1990,7 +2278,7 @@ class MainWindow(QMainWindow):
                 self._on_speaker_error(index, reason)
             return
 
-        if self._auto_speaker_active:
+        if self._auto_speaker_active and self._queue_entries[path].auto_speakers:
             self._export_finished_formats(path, result, destination, ["json", "txt", "srt", "docx"])
         if self._open_path == path:
             self._remember_open_result()
@@ -2002,13 +2290,15 @@ class MainWindow(QMainWindow):
         self._result_sources[path] = stamp
         if self._open_path == path:
             self._show_result(path, result)
+        if completion.has_speaker_labels and path in self._batch_speakers:
+            self._batch_labelled.add(path)
         self._record_saved_result(index, path, completion)
         self._speakers_saved += 1
         logger.info("Метки спикеров сохранены в редакторе: %s", path.name)
 
     def _show_result(self, path: Path, result: TranscribeResult):
         self._result_editor.set_preview(False)
-        self._record_caption.setText("Расшифровка")
+        self._record_caption.setText(path.name)
         self._result_editor.load_result(
             result, source_path=path, dirty=path in self._dirty_paths,
             cell=self._editor_cells.get(path),
@@ -2029,6 +2319,8 @@ class MainWindow(QMainWindow):
 
     def _set_file_status(self, index: int, status: str, *, reason: str = ""):
         self._file_queue.set_status(index, status, reason=reason)
+        if status in _FINISHED_STATUSES:
+            self._refresh_stage_label(self._file_queue.files[index], index)
         self._update_record_actions()
         self._update_queue_summary()
         path = self._file_queue.files[index]
@@ -2099,6 +2391,7 @@ class MainWindow(QMainWindow):
                 return candidate
 
     def _on_file_selected(self, index: int):
+        self._flush_workspace_note()
         path = self._file_queue.files[index]
         if self._pages.currentWidget() is self._intake and self._intake_scope != path:
             self._intake.flush_note()
@@ -2174,6 +2467,8 @@ class MainWindow(QMainWindow):
                     if self._needs_speaker_pass(path):
                         self._set_speaker_stage(path, "waiting")
                         self._memory_deferrals.setdefault(path, 0)
+                elif self._recover_alignment_after_oom(path, source_before):
+                    return
                 else:
                     self._record_issue(self._active_index, reason, source_before, deferred=True)
                 if path in self._memory_deferrals:
@@ -2200,6 +2495,27 @@ class MainWindow(QMainWindow):
             if worker is not None:
                 worker.acknowledge_result()
 
+    def _recover_alignment_after_oom(self, path, source_before) -> bool:
+        # A combined run can run out of memory after it has already committed
+        # ASR. Give the cheaper alignment pass an independent memory check.
+        config = self._active_config
+        if (self._active_step != "align" or config is None or config.resource_phase is not None
+                or source_before is None or queue_state.file_fingerprint(path) != source_before
+                or path in self._lost_checkpoints):
+            return False
+        location = TranscribeEngine._checkpoint_location(path, config)
+        if location is None or not location[0].is_file():
+            return False
+        self._queue_entries[path] = replace(self._queue_entries[path], align_checkpoint=location[0].name,
+                                            align_source=source_before, issue=None)
+        self._memory_deferrals.pop(path, None)
+        self._oom_baselines.pop(path, None)
+        self._set_file_status(self._active_index, FileStatus.PENDING)
+        self._refresh_stage_label(path, self._active_index)
+        self._save_queue()
+        logger.info("После нехватки памяти продолжим с выравнивания сохранённой речи: %s", path.name)
+        return True
+
     def _on_file_error(self, index: int, error: str, *, save: bool = True):
         path = self._file_queue.files[index]
         stamp = self._active_source if path == self._active_path else queue_state.file_fingerprint(path)
@@ -2222,17 +2538,23 @@ class MainWindow(QMainWindow):
             entry = self._queue_entries[path]
             if entry.recognition_attempt and entry.completion and entry.completion.has_current_transcript(path):
                 self._queue_entries[path] = replace(entry, issue=issue if deferred else None,
-                                                    recognition_attempt=entry.recognition_attempt if deferred else None)
+                                                    recognition_attempt=entry.recognition_attempt if deferred else None,
+                                                    align_checkpoint=entry.align_checkpoint if deferred else None,
+                                                    align_source=entry.align_source if deferred else None)
                 status = FileStatus.DEFERRED if deferred else self._completed_status(path, entry.completion)
                 if not deferred:
                     logger.warning("Повторное распознавание остановлено. Предыдущий текст сохранён: %s", reason)
             else:
-                self._queue_entries[path] = queue_state.QueueEntry(path, issue=issue)
+                self._queue_entries[path] = queue_state.QueueEntry(
+                    path, issue=issue, align_checkpoint=entry.align_checkpoint if entry.align_source == stamp else None,
+                    align_source=entry.align_source if entry.align_source == stamp else None,
+                )
                 status = FileStatus.DEFERRED if deferred else FileStatus.ERROR
             self._set_file_status(index, status, reason=reason)
         else:
             self._queue_entries[path] = queue_state.QueueEntry(path)
             self._set_file_status(index, FileStatus.PENDING)
+        self._refresh_stage_label(path, index)
         if deferred and log_deferral:
             logger.info("Отложен «%s»: %s", path.name, reason)
 
@@ -2241,15 +2563,16 @@ class MainWindow(QMainWindow):
         completion = self._queue_entries[path].completion
         if completion is not None:
             self._set_file_status(index, self._completed_status(path, completion))
+            if self._speaker_stages.get(path) == "retry":
+                return
             if not self._needs_speaker_pass(path):
                 self._set_speaker_stage(path, None)
-            elif self._speaker_stages.get(path) != "retry":
+            else:
                 self._set_speaker_stage(path, "queued")
 
     def _on_speaker_error(self, index: int, error: str):
         path = self._file_queue.files[index]
-        if self._needs_speaker_pass(path):
-            self._set_speaker_stage(path, "retry")
+        self._set_speaker_stage(path, "retry")
         self._restore_speaker_status(index)
         self._queue_errors.append(f"«{path.name}»:\n{error}")
 
@@ -2273,6 +2596,7 @@ class MainWindow(QMainWindow):
                 self._set_speaker_stage(self._active_path, "queued")
             elif stopped and status == FileStatus.PROCESSING:
                 self._set_file_status(self._active_index, FileStatus.PENDING)
+                self._refresh_stage_label(self._active_path, self._active_index)
             elif not self._needs_speaker_pass(self._active_path) and status not in (FileStatus.PENDING, FileStatus.UNSAVED):
                 self._run_paths.discard(self._active_path)
         self._auto_speaker_active = False
@@ -2310,7 +2634,7 @@ class MainWindow(QMainWindow):
         self._set_running(False)
         self._update_scheduling_controls()
 
-        statuses = self._file_queue.statuses
+        statuses = list(self._batch_statuses().values())
         total = len(statuses)
         done = statuses.count(FileStatus.DONE)
         text_ready = statuses.count(FileStatus.TEXT_READY)
@@ -2335,6 +2659,7 @@ class MainWindow(QMainWindow):
             self._begin_memory_resume("Ожидаю проверки памяти и длительности")
         else:
             self._progress_card.finish(ok=ok, paused=paused, completion_note=notes)
+        self._update_queue_summary()
 
         finished = done + text_ready + no_speech - pending_speakers - retry_speakers
         summary = f"Итог: полностью обработано {finished} из {total}"
@@ -2394,6 +2719,7 @@ class MainWindow(QMainWindow):
         self._update_scheduling_controls()
         completed = not stopped or pause_requested and not remaining
         self._progress_card.finish(ok=completed and not self._queue_unsaved and not self._queue_errors)
+        self._update_queue_summary()
         summary = f"Разметка спикеров сохранена: {self._speakers_saved}"
         if self._queue_errors:
             summary += f", ошибок: {len(self._queue_errors)}"
@@ -2402,6 +2728,15 @@ class MainWindow(QMainWindow):
         self._toast(summary)
         logger.info(summary)
         self._after_pass(speaker_only=True)
+        if self._memory_resume_timer.isActive():
+            if self._memory_resume_indices():
+                self._show_memory_wait("Ожидаем освобождения памяти")
+            else:
+                self._stop_memory_resume()
+                self._queue_paused = False
+                self._run_paths = None
+                self._resume_first_path = None
+                self._update_start_btn()
 
     def _after_pass(self, *, speaker_only: bool = False):
         if self._close_after_queue:
@@ -2525,6 +2860,7 @@ class MainWindow(QMainWindow):
         self._export_formats(result, path, output_dir, stem, formats, canonical=canonical, note=note)
 
     def _on_export_all(self):
+        self._flush_workspace_note()
         self._result_editor.flush_edit()
         result = self._result_editor.get_edited_result()
         path = self._open_path
@@ -2555,6 +2891,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка экспорта", str(exc))
 
     def _on_export_ready(self):
+        self._flush_workspace_note()
         if self._batch_export is not None:
             return
         records = self._ready_export_paths()
@@ -2675,7 +3012,6 @@ class MainWindow(QMainWindow):
     def _set_running(self, running: bool):
         self._start_btn.setEnabled(not running)
         self._retry_btn.setEnabled(not running)
-        self._retry_selected_btn.setEnabled(not running)
         self._file_queue.set_enabled(not running)
         self._sync_intake()
         self._update_record_actions()
@@ -2684,34 +3020,197 @@ class MainWindow(QMainWindow):
         self._update_start_btn()
 
     def _update_start_btn(self):
-        workspace = self._pages.currentWidget() is self._workspace_page
-        statuses = self._file_queue.statuses
-        idle = self._worker is None
-        can_start = FileStatus.PENDING in statuses or any(self._needs_speaker_pass(p) for p in self._file_queue.files)
-        self._start_btn.setVisible(workspace and idle and not self._queue_paused and can_start)
         self._resume_btn.setVisible(self._queue_paused and self._worker is None
                                     and not self._memory_resume_timer.isActive())
-        self._start_btn.setEnabled(bool(self._file_queue.files) and self._worker is None
-                                   and not self._queue_unsaved)
-        has_completed = any(status in _FINISHED_STATUSES for status in statuses)
-        self._start_btn.setText("Продолжить" if has_completed or self._queue_paused else "Запустить очередь")
-        self._start_btn.setToolTip("Обработать ожидающие записи в очереди")
+        self._refresh_commands()
 
     def _update_retry_btn(self):
-        available = not self._queue_unsaved
-        retry = len(self._file_queue.retry_indices())
-        marked = len(self._checked_retry_indices())
-        self._retry_btn.setText(f"Повторить ошибки и отложенные ({retry})")
-        self._retry_selected_btn.setText(f"Запустить отмеченные ({marked})")
-        workspace = self._pages.currentWidget() is self._workspace_page
-        self._retry_btn.setVisible(workspace and available and retry > 0)
-        self._retry_selected_btn.setVisible(workspace and available and marked > 0)
-        self._retry_selected_btn.setEnabled(available)
-        self._retry_btn.setEnabled(available)
+        errors = self._file_queue.failed_indices()
+        self._retry_btn.setText(f"Повторить ошибки ({len(errors)})")
+        self._retry_btn.setVisible(bool(errors))
+        self._retry_btn.setEnabled(not self._queue_unsaved)
+        self._refresh_commands()
+
+    def _retry_manual_errors(self):
+        self._retry_files(self._file_queue.failed_indices())
+
+    def _on_checked_scope(self):
+        self._commands.scope.setCurrentIndex(self._commands.scope.findData("marked"))
+        self._refresh_commands()
+
+    def _on_filtered_scope(self):
+        if self._commands.scope.currentData() != "marked":
+            self._commands.scope.setCurrentIndex(self._commands.scope.findData("visible"))
+        self._refresh_commands()
+
+    def _command_paths(self):
+        scope = self._commands.scope.currentData()
+        if scope == "marked":
+            checked = set(self._file_queue.checked_paths())
+            return [p for p in self._file_queue.visible_paths() if p in checked]
+        if scope == "visible":
+            return self._file_queue.visible_paths()
+        if scope == "all":
+            return self._file_queue.files
+        return [self._open_path] if self._open_path is not None else []
+
+    def _transcription_targets(self, paths):
+        selected = set(paths)
+        running = self._worker is not None or self._queue_paused
+        scheduled = (self._run_paths or set()) if running else set()
+        return [i for i, (path, status) in enumerate(zip(self._file_queue.files, self._file_queue.statuses))
+                if path in selected and path not in scheduled and status in (FileStatus.PENDING, FileStatus.DEFERRED)
+                and not self._needs_speaker_pass(path)]
+
+    def _speaker_targets(self, paths):
+        jobs = self._selected_speaker_jobs(paths)
+        scheduled = {p for p in self._run_paths or () if self._needs_speaker_pass(p)}
+        missing = [p for p, job in jobs.items() if not job.has_speaker_labels and p not in scheduled]
+        if missing:
+            return missing, False
+        return [p for p, job in jobs.items() if job.has_speaker_labels and p not in scheduled], True
+
+    def _refresh_commands(self, *_):
+        if not hasattr(self, "_intake"):
+            return
+        paths = self._command_paths()
+        indices = self._transcription_targets(paths)
+        files = self._file_queue.files
+        count = len(indices)
+        settings = []
+        for i in indices:
+            try:
+                path = files[i]
+                card = self._metadata.get(path)
+                settings.append(effective_intake_settings(self._defaults, card.overrides)
+                                if card is not None else self._effective_settings(path))
+            except (OSError, ValueError):
+                continue
+        results = {bool(cfg["diarize"] and not cfg["archive_mode"]) for cfg in settings}
+        result = "По параметрам записей" if len(results) != 1 else (
+            "Текст с разделением на спикеров" if True in results else "Только текст")
+        c = self._commands
+        jobs = self._selected_speaker_jobs(paths)
+        if count:
+            c.result.setText("Результат: " + result)
+        elif jobs:
+            c.result.setText("Текст уже готов")
+        else:
+            c.result.setText("Нет новых записей в выборе")
+        c.result.setToolTip(c.result.text())
+        c.result.setEnabled(bool(count))
+        c.with_speakers.setChecked(results == {True})
+        c.text_only.setChecked(results == {False})
+        deferral = {cfg.get("defer_speakers_on_memory", True) for cfg in settings}
+        c.deferral_hint.setText("При нехватке памяти разметка начнётся позже автоматически."
+                                if deferral == {True} else "Порядок при нехватке памяти задаётся в параметрах записи.")
+        self._start_btn.setText(f"Транскрибировать {count} {recordings(count)}" if count else "Транскрибировать запись")
+        self._start_btn.setEnabled(bool(count) and not self._speaker_request_block())
+        targets, repeat = self._speaker_targets(paths)
+        can_run = not self._speaker_request_block() and (not repeat or self._worker is None)
+        caption = "Разметить спикеров"
+        if targets and repeat:
+            caption += " заново"
+        elif len(paths) > 1 and targets:
+            count_targets = len(targets)
+            unit = "записи" if count_targets % 10 == 1 and count_targets % 100 != 11 else "записях"
+            caption += f" в {count_targets} {unit}"
+        self._rediarize_btn.setText(caption)
+        self._rediarize_btn.setEnabled(bool(targets) and can_run)
+        c.speaker_options.setEnabled(bool(jobs) and not self._queue_unsaved)
+        c.one_speaker.setEnabled(bool(jobs) and self._worker is None and not self._speaker_request_block())
+        if jobs and not targets:
+            c.speaker_options.setText("Разметка уже в очереди")
+        elif len(jobs) == 1:
+            try:
+                speaker_count = self._effective_settings(next(iter(jobs))).get("speakers") or "авто"
+            except (OSError, ValueError):
+                speaker_count = "по записи"
+            c.speaker_options.setText(f"Число спикеров: {speaker_count}")
+        else:
+            c.speaker_options.setText("Число спикеров: по записям")
+        c.scope_detail.setText(paths[0].name if len(paths)==1 else f"Выбрано записей: {len(paths)}")
+        c.scope_detail.setToolTip(c.scope_detail.text())
+
+    def _set_command_result(self, speakers):
+        for i in self._transcription_targets(self._command_paths()):
+            path = self._file_queue.files[i]
+            if not self._edit_scoped_settings(path, {"diarize": speakers, "archive_mode": False}):
+                break
+        log_ui_action("queue.result_mode", diarize=speakers)
+        self._refresh_commands()
+
+    def _transcribe_scope(self):
+        indices = self._transcription_targets(self._command_paths())
+        if indices and not self._speaker_request_block():
+            if self._worker is not None or self._queue_paused:
+                self._retry_files(indices)
+            else:
+                self._queue_errors.clear()
+                self._queue_warnings.clear()
+                self._start_pass(indices, include_new=False)
+
+    def _open_speaker_options(self):
+        paths = list(self._selected_speaker_jobs(self._command_paths()))
+        if not paths:
+            return
+        changes = choose_speaker_settings(self, len(paths), self._effective_settings(paths[0]))
+        if changes is not None:
+            for path in paths:
+                if not self._edit_scoped_settings(path, changes):
+                    break
+            self._refresh_commands()
+
+    def _edit_scoped_settings(self, path, changes):
+        try:
+            overrides = {**self._metadata_for(path).overrides, **changes}
+            self._metadata[path] = save_recording(path, overrides=overrides)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Параметры записи", f"{path.name}: {exc}")
+            return False
+        self._file_estimates.pop(path, None)
+        self._oom_baselines.pop(path, None)
+        self._memory_resume_samples = 0
+        return True
+
+    def _run_scoped_speakers(self, *_args, single_speaker=False):
+        paths = self._command_paths()
+        targets = list(self._selected_speaker_jobs(paths)) if single_speaker else self._speaker_targets(paths)[0]
+        if targets:
+            self._start_speaker_pass(single_speaker=single_speaker, paths=targets)
+
+    def _track_batch(self, paths, *, reset=False, speakers_only=False):
+        if reset:
+            self._batch_text.clear()
+            self._batch_speakers.clear()
+            self._batch_labelled.clear()
+        for path in paths:
+            entry = self._queue_entries.get(path)
+            if entry is None:
+                continue
+            if speakers_only or self._needs_speaker_pass(path):
+                self._batch_speakers.add(path)
+                self._batch_labelled.discard(path)
+            elif entry.completion is None or entry.recognition_attempt:
+                self._batch_text.add(path)
+                self._batch_labelled.discard(path)
+                card = self._metadata.get(path)
+                try:
+                    options = (effective_intake_settings(self._defaults, card.overrides)
+                               if card else self._effective_settings(path))
+                except (ValueError, OSError):
+                    continue
+                if options["diarize"] and not options["archive_mode"]:
+                    self._batch_speakers.add(path)
+
+    def _batch_statuses(self):
+        tracked = self._batch_text | self._batch_speakers
+        return {p: status for p, status in zip(self._file_queue.files, self._file_queue.statuses)
+                if not tracked or p in tracked}
 
     def _unfinished_speaker_counts(self) -> tuple[int, int]:
         pending = retry = 0
-        for path, status in zip(self._file_queue.files, self._file_queue.statuses):
+        for path, status in self._batch_statuses().items():
             if status == FileStatus.TEXT_READY and self._needs_speaker_pass(path):
                 if self._speaker_stages.get(path) == "retry":
                     retry += 1
@@ -2720,21 +3219,38 @@ class MainWindow(QMainWindow):
         return pending, retry
 
     def _update_queue_summary(self):
-        statuses = self._file_queue.statuses
+        by_path = self._batch_statuses()
+        statuses = list(by_path.values())
         pending, retry = self._unfinished_speaker_counts()
-        ready = sum(status in _FINISHED_STATUSES for status in statuses) - pending - retry
-        text = f"Готово {ready} из {len(statuses)}"
+        parts = []
+        if self._batch_text or self._batch_speakers:
+            finished = {p for p, status in by_path.items() if status in _FINISHED_STATUSES}
+            silent = {p for p, status in by_path.items() if status == FileStatus.NO_SPEECH}
+            if self._batch_text:
+                parts.append(f"Текст {len(self._batch_text & finished)}/{len(self._batch_text)}")
+            speakers = self._batch_speakers - silent
+            if speakers:
+                parts.append(f"Спикеры {len(speakers & self._batch_labelled & finished)}/{len(speakers)}")
+            if silent:
+                parts.append(f"Без речи: {len(silent)}")
+        else:
+            ready = sum(status in _FINISHED_STATUSES for status in statuses) - pending - retry
+            parts.append(f"Готово {ready} из {len(statuses)}")
+        text = "  ·  ".join(parts)
         if pending:
             text += f"  ·  Осталась разметка: {pending}"
         if retry:
             text += f"  ·  Повторить разметку: {retry}"
-        if FileStatus.DEFERRED in statuses:
-            text += f"  ·  Ждут памяти: {statuses.count(FileStatus.DEFERRED)}"
+        waiting = sum(status == FileStatus.DEFERRED or self._speaker_stages.get(p) == "waiting"
+                      for p, status in by_path.items())
+        if waiting:
+            text += f"  ·  Ждут памяти: {waiting}"
         if FileStatus.ERROR in statuses:
             text += f"  ·  Ошибки: {statuses.count(FileStatus.ERROR)}"
         self._progress_card.set_queue_summary(text)
 
     def closeEvent(self, event):
+        self._flush_workspace_note()
         if not self._intake.retry_notes():
             self.statusBar().showMessage("Примечание не сохранено. Проверьте свободное место и повторите сохранение.")
             event.ignore()
@@ -2772,6 +3288,7 @@ class MainWindow(QMainWindow):
                 return
         self._stop_memory_resume()
         self._idle_timer.stop()
+        self._speaker_index_timer.stop()
         self._save_splitter_state()
         if self._batch_export is not None:
             self._batch_timer.stop()
