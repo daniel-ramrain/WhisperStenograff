@@ -15,7 +15,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
     QPushButton, QMessageBox, QLabel, QCheckBox, QFrame,
-    QScrollArea, QSplitter, QFileDialog,
+    QScrollArea, QSplitter, QFileDialog, QSizePolicy,
 )
 
 from transcribe import TranscribeConfig, TranscribeResult, TranscribeEngine, overall_progress
@@ -43,8 +43,15 @@ logger = logging.getLogger(__name__)
 # Free the cached models after this much idle time so an open-but-unused window
 # does not keep several GB of VRAM/RAM reserved.
 _IDLE_UNLOAD_MS = 5 * 60 * 1000
+_MEMORY_RESUME_INTERVAL_MS = 2500
+_MEMORY_RESUME_SAMPLES = 3
+_MAX_MEMORY_FAILURES_PER_PASS = 2
 _FINISHED_STATUSES = (FileStatus.DONE, FileStatus.TEXT_READY, FileStatus.NO_SPEECH)
 _RETRY_STATUSES = (FileStatus.ERROR, FileStatus.DEFERRED)
+_SPLITTER_STYLE = (
+    "QSplitter::handle { background-color: #313244; border-radius: 3px; }"
+    "QSplitter::handle:hover { background-color: #585b70; }"
+)
 
 _COMPUTE_RU = {"float16": "точность float16", "int8": "точность int8",
                "float32": "точность float32"}
@@ -115,6 +122,10 @@ class MainWindow(QMainWindow):
         self._deferred_active_path: Path | None = None
         self._resume_first_path: Path | None = None
         self._low_ram_samples = 0
+        self._memory_deferrals: dict[Path, int] = {}
+        self._memory_resume_candidate: Path | None = None
+        self._memory_resume_samples = 0
+        self._preflight_wait_requested = False
         self._pass_config: TranscribeConfig | None = None
         self._queue_paused = False
         self._close_after_queue = False
@@ -127,15 +138,28 @@ class MainWindow(QMainWindow):
         self._memory_timer = QTimer(self)
         self._memory_timer.setInterval(1000)
         self._memory_timer.timeout.connect(self._check_running_memory)
+        self._memory_resume_timer = QTimer(self)
+        self._memory_resume_timer.setInterval(_MEMORY_RESUME_INTERVAL_MS)
+        self._memory_resume_timer.timeout.connect(self._check_memory_resume)
 
+        self.setAcceptDrops(True)
         central = QWidget()
         self.setCentralWidget(central)
         root = QHBoxLayout(central)
         root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
 
-        root.addWidget(self._build_left_panel())
-        root.addWidget(self._build_right_panel(), stretch=1)
+        self._workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._workspace_splitter.setObjectName("workspaceSplitter")
+        self._workspace_splitter.setHandleWidth(8)
+        self._workspace_splitter.setChildrenCollapsible(False)
+        self._workspace_splitter.setStyleSheet(_SPLITTER_STYLE)
+        self._queue_panel = self._build_left_panel()
+        self._workspace_splitter.addWidget(self._queue_panel)
+        self._workspace_splitter.addWidget(self._build_right_panel())
+        self._workspace_splitter.setStretchFactor(1, 1)
+        self._workspace_splitter.setSizes([380, 880])
+        root.addWidget(self._workspace_splitter)
+        self._restore_splitter_state()
 
         root_logger = logging.getLogger()
         root_logger.addHandler(self._log_panel.log_handler)
@@ -193,10 +217,15 @@ class MainWindow(QMainWindow):
             self._audio.set_source(None)
             self._show_file_status("")
         if not files:
+            self._stop_memory_resume()
+            self._memory_deferrals.clear()
             self._queue_paused = False
             self._run_paths = None
             self._progress_card.reset()
-        elif self._queue_paused and self._worker is None and not self._waiting_indices():
+        elif (self._queue_paused and self._worker is None
+              and not (self._memory_resume_indices() if self._memory_resume_timer.isActive()
+                       else self._waiting_indices())):
+            self._stop_memory_resume()
             self._queue_paused = False
             self._run_paths = None
             self._progress_card.finish(ok=not self._file_queue.retry_indices() and not self._queue_unsaved)
@@ -233,6 +262,7 @@ class MainWindow(QMainWindow):
             if was_unsaved:
                 self._log_panel.append_log("Очередь сохранена. Можно продолжить обработку.")
         else:
+            self._cancel_memory_resume("Очередь не сохранена")
             if self._worker is not None and (not self._worker.stop_requested or self._worker.pause_after_current):
                 self._on_stop_after_current()
             if not was_unsaved:
@@ -331,15 +361,43 @@ class MainWindow(QMainWindow):
         self._update_speaker_controls()
 
     # ------------------------------------------------------------- UI build
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls() and self._file_queue.add_drop_urls(event.mimeData().urls()):
+            self._queue_toggle.setChecked(True)
+            event.acceptProposedAction()
+
     def _build_left_panel(self) -> QWidget:
         left = QWidget()
-        left.setFixedWidth(360)
         layout = QVBoxLayout(left)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
         self._file_queue = FileQueuePanel()
-        layout.addWidget(self._file_queue, stretch=1)
+        self._file_queue.setMinimumHeight(260)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(self._build_settings_panel())
+
+        self._queue_splitter = QSplitter(Qt.Orientation.Vertical)
+        self._queue_splitter.setObjectName("queueSplitter")
+        self._queue_splitter.setHandleWidth(8)
+        self._queue_splitter.setChildrenCollapsible(False)
+        self._queue_splitter.setStyleSheet(_SPLITTER_STYLE)
+        self._queue_splitter.addWidget(self._file_queue)
+        self._queue_splitter.addWidget(scroll)
+        self._queue_splitter.setStretchFactor(0, 1)
+        self._queue_splitter.setSizes([430, 180])
+        layout.addWidget(self._queue_splitter, stretch=1)
 
         speaker_actions = QHBoxLayout()
         self._rediarize_btn = QPushButton("Разделить по спикерам")
@@ -353,14 +411,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(speaker_actions)
         self._update_speaker_controls()
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(self._build_settings_panel())
-        layout.addWidget(scroll, stretch=1)
-
-        self._settings_btn = QPushButton("Дополнительно (токен, папка вывода)")
+        self._settings_btn = QPushButton("Расширенные настройки")
+        self._settings_btn.setToolTip("Фоновый режим CPU, токен, папка вывода и другие параметры")
         self._settings_btn.clicked.connect(self._on_open_settings)
         layout.addWidget(self._settings_btn)
         self._background_cpu_hint = QLabel()
@@ -371,18 +423,19 @@ class MainWindow(QMainWindow):
         self._memory_hint.setVisible(False)
         layout.addWidget(self._memory_hint)
 
-        self._start_btn = QPushButton("Запустить")
+        self._start_btn = QPushButton("Запустить очередь")
         self._start_btn.setObjectName("startBtn")
         self._start_btn.clicked.connect(self._on_start)
         layout.addWidget(self._start_btn)
 
         retry_actions = QHBoxLayout()
-        self._retry_selected_btn = QPushButton("Повторить отмеченные")
-        self._retry_selected_btn.setToolTip("Запустить отмеченные флажками записи без готового текста")
+        self._retry_selected_btn = QPushButton("Запустить отмеченные")
+        self._retry_selected_btn.setToolTip("Запустить отмеченные ожидающие и отложенные записи, а также записи с ошибкой")
         self._retry_selected_btn.clicked.connect(self._on_retry_selected)
         self._retry_selected_btn.hide()
         retry_actions.addWidget(self._retry_selected_btn)
-        self._retry_btn = QPushButton("Повторить все сбои")
+        self._retry_btn = QPushButton("Повторить сбои")
+        self._retry_btn.setToolTip("Повторить все записи с ошибкой или отложенные из-за памяти")
         self._retry_btn.clicked.connect(self._on_retry_failed)
         self._retry_btn.hide()
         retry_actions.addWidget(self._retry_btn)
@@ -508,6 +561,12 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
+        self._queue_toggle = QPushButton("Скрыть очередь")
+        self._queue_toggle.setCheckable(True)
+        self._queue_toggle.setChecked(True)
+        self._queue_toggle.toggled.connect(self._set_queue_panel_visible)
+        layout.addWidget(self._queue_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
+
         self._progress_card = ProgressCard()
         layout.addWidget(self._progress_card)
 
@@ -526,11 +585,7 @@ class MainWindow(QMainWindow):
             self._media_splitter.setStretchFactor(0, 3)
             self._media_splitter.setStretchFactor(1, 2)
             self._media_splitter.setSizes([460, 300])
-            self._media_splitter.setStyleSheet(
-                "QSplitter::handle { background-color: #313244; border-radius: 3px; }"
-                "QSplitter::handle:hover { background-color: #585b70; }"
-            )
-            self._restore_splitter_state()
+            self._media_splitter.setStyleSheet(_SPLITTER_STYLE)
             layout.addWidget(self._media_splitter, stretch=1)
         else:
             layout.addWidget(self._result_editor, stretch=1)
@@ -543,23 +598,31 @@ class MainWindow(QMainWindow):
 
         return right
 
+    def _set_queue_panel_visible(self, visible: bool):
+        self._queue_panel.setVisible(visible)
+        self._queue_toggle.setText("Скрыть очередь" if visible else "Показать очередь")
+
     def _build_export_bar(self) -> QWidget:
         bar = QFrame()
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(0, 0, 0, 0)
+        bar_layout = QVBoxLayout(bar)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
+        bar_layout.setSpacing(4)
+        formats = QHBoxLayout()
+        formats.setSpacing(8)
+        bar_layout.addLayout(formats)
+        layout = QHBoxLayout()
         layout.setSpacing(8)
+        bar_layout.addLayout(layout)
 
         self._format_checks: dict[str, QCheckBox] = {}
         for fmt in ("txt", "srt", "docx", "json"):
             cb = QCheckBox(fmt.upper())
             cb.setChecked(True)
             self._format_checks[fmt] = cb
-            layout.addWidget(cb)
+            formats.addWidget(cb)
 
-        self._export_status = QLabel("")
-        self._export_status.setObjectName("subtext")
-        layout.addWidget(self._export_status, stretch=1)
-
+        formats.addStretch(1)
+        layout.addStretch(1)
         self._copy_btn = QPushButton("Копировать")
         self._copy_btn.setEnabled(False)
         self._copy_btn.clicked.connect(self._on_copy)
@@ -569,7 +632,7 @@ class MainWindow(QMainWindow):
         self._diag_btn.setToolTip("Собрать логи и сведения о системе в zip "
                                   "для отчёта о проблеме")
         self._diag_btn.clicked.connect(self._on_collect_diagnostics)
-        layout.addWidget(self._diag_btn)
+        formats.addWidget(self._diag_btn)
 
         self._open_dir_btn = QPushButton("Открыть папку")
         self._open_dir_btn.clicked.connect(self._on_open_output_dir)
@@ -586,6 +649,12 @@ class MainWindow(QMainWindow):
         self._export_all_btn.clicked.connect(self._on_export_all)
         layout.addWidget(self._export_all_btn)
 
+        # A long export path must wrap instead of setting the workspace's minimum width.
+        self._export_status = QLabel("")
+        self._export_status.setObjectName("subtext")
+        self._export_status.setWordWrap(True)
+        self._export_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        bar_layout.addWidget(self._export_status)
         return bar
 
     # ----------------------------------------------------------- config glue
@@ -619,6 +688,7 @@ class MainWindow(QMainWindow):
     def _persist_quick(self, *_):
         if getattr(self, "_loading", False):
             return
+        self._cancel_memory_resume("Настройки изменились")
         if hasattr(self, "_memory_hint"):
             self._memory_hint.setVisible(False)
         cfg = _load_config()
@@ -674,6 +744,7 @@ class MainWindow(QMainWindow):
         previous_device = self._build_config().device
         dlg = SettingsDialog(self)
         if dlg.exec():
+            self._cancel_memory_resume("Настройки изменились")
             self._apply_saved_config()
             if self._build_config().device != previous_device:
                 self._unload_engine()
@@ -683,11 +754,14 @@ class MainWindow(QMainWindow):
         if not self._file_queue.files or self._worker is not None:
             return
         self._refresh_completed()
-        indices = self._waiting_indices()
+        if self._memory_resume_timer.isActive() or (self._queue_paused and self._resume_first_path is not None):
+            indices = self._memory_resume_indices()
+        else:
+            indices = self._waiting_indices()
         files = self._file_queue.files
         if self._resume_first_path in files:
             first = files.index(self._resume_first_path)
-            if self._file_queue.statuses[first] == FileStatus.DEFERRED:
+            if first not in indices and self._file_queue.statuses[first] == FileStatus.DEFERRED:
                 indices.insert(0, first)
         if not indices:
             if self._file_queue.retry_indices():
@@ -710,12 +784,16 @@ class MainWindow(QMainWindow):
         if not indices:
             return
 
+        self._stop_memory_resume()
+        statuses = self._file_queue.statuses
+        self._memory_deferrals = {files[i]: 0 for i in indices if statuses[i] == FileStatus.DEFERRED}
+        self._preflight_wait_requested = False
         self._run_paths = {files[i] for i in indices}
         self._accept_new_files = include_new
         self._idle_timer.stop()
         self._pass_config = self._build_config()
         index = self._admit_next(indices, interactive=True)
-        if index is None:
+        if index is None and not self._preflight_wait_requested:
             self._queue_paused = True
             self._progress_card.finish(ok=False, paused=not self._queue_unsaved,
                                        pause_reason="Проверка памяти или длительности")
@@ -734,6 +812,12 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Ошибка экспорта", str(exc))
                 self._idle_timer.start(_IDLE_UNLOAD_MS)
                 return
+        if index is None:
+            self._queue_paused = True
+            self._set_running(False)
+            self._update_scheduling_controls()
+            self._begin_memory_resume("Ожидаю запас памяти")
+            return
         self._queue_paused = False
         if self._active_result_index in indices and self._open_path not in self._current_results:
             self._show_file_status(self._file_queue.statuses[self._active_result_index])
@@ -784,7 +868,7 @@ class MainWindow(QMainWindow):
         self._memory_hint.setVisible(True)
         return None, deferred
 
-    def _start_file(self, path: Path):
+    def _start_file(self, path: Path, *, automatic: bool = False):
         # Choose one file on the UI thread. All notifications from this worker
         # belong to this path, even if a pending row moves during processing.
         config = self._pass_config
@@ -799,7 +883,7 @@ class MainWindow(QMainWindow):
         self._worker.setup(
             [path], config, engine=self._ensure_engine(), wait_for_save=True,
             speaker_job=speaker_job, defer_speakers=archive,
-            retry_smaller_batch=_load_config().get("retry_smaller_batch") is True,
+            retry_smaller_batch=not automatic and _load_config().get("retry_smaller_batch") is True,
         )
         self._progress_card.start_run(speaker_only=speaker_job is not None, archive_mode=archive)
         self._set_running(True)
@@ -864,6 +948,7 @@ class MainWindow(QMainWindow):
             self._toast("Выберите записи с готовым текстом")
             return
         indices = [i for i, path in enumerate(self._file_queue.files) if path in selected]
+        self._cancel_memory_resume("Запущена разметка спикеров")
         self._idle_timer.stop()
         if not single_speaker and not self._preflight_ok(indices, diarize_only=True):
             self._idle_timer.start(_IDLE_UNLOAD_MS)
@@ -954,6 +1039,10 @@ class MainWindow(QMainWindow):
             if change_text:
                 lines.append(f"Облегчённый профиль: {change_text}")
                 apply_btn = box.addButton("Применить и перепроверить", QMessageBox.ButtonRole.AcceptRole)
+            wait_btn = None
+            if (not diarize_only and self._pass_config is not None and not unknown
+                    and all(budget.free_gb is not None for _, budget in budgets)):
+                wait_btn = box.addButton("Ждать освобождения памяти", QMessageBox.ButtonRole.ActionRole)
             run_btn = box.addButton("Запустить как есть", QMessageBox.ButtonRole.DestructiveRole)
             cancel_btn = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
             box.setDefaultButton(cancel_btn)
@@ -968,6 +1057,9 @@ class MainWindow(QMainWindow):
             if clicked is run_btn:
                 logger.warning("Запуск по явному подтверждению: %s", " ".join(rec.reasons))
                 return True
+            if wait_btn is not None and clicked is wait_btn:
+                self._pass_config = config
+                self._preflight_wait_requested = True
             return False
 
     def _describe_overrides(self, overrides: dict) -> str:
@@ -1036,11 +1128,95 @@ class MainWindow(QMainWindow):
             worker.request_memory_stop(reason)
             self._progress_card.set_stopping(memory=True)
 
+    def _memory_resume_indices(self) -> list[int]:
+        indices = set(self._waiting_indices())
+        files = self._file_queue.files
+        for index, (path, status) in enumerate(zip(files, self._file_queue.statuses)):
+            attempts = self._memory_deferrals.get(path)
+            if (status != FileStatus.DEFERRED or attempts is None
+                    or attempts >= _MAX_MEMORY_FAILURES_PER_PASS):
+                continue
+            issue = self._queue_entries[path].issue
+            if issue is not None and issue.is_current(path):
+                indices.add(index)
+        return sorted(indices, key=lambda index: (files[index] != self._resume_first_path, index))
+
+    def _begin_memory_resume(self, reason: str):
+        self._progress_card.finish(ok=False, paused=True)
+        self._progress_card.wait_for_memory(reason)
+        self._memory_resume_timer.start()
+        self._idle_timer.start(_IDLE_UNLOAD_MS)
+
+    def _stop_memory_resume(self):
+        self._memory_resume_timer.stop()
+        self._memory_resume_candidate = None
+        self._memory_resume_samples = 0
+
+    def _cancel_memory_resume(self, reason: str):
+        if self._memory_resume_timer.isActive():
+            self._stop_memory_resume()
+            self._progress_card.finish(ok=False, paused=True, pause_reason=reason)
+
+    def _check_memory_resume(self):
+        if (not self._memory_resume_timer.isActive() or self._worker is not None
+                or self._close_after_queue or self._queue_unsaved):
+            return
+        if QApplication.activeModalWidget() is not None:
+            self._memory_resume_candidate = None
+            self._memory_resume_samples = 0
+            return
+        indices = self._memory_resume_indices()
+        if not indices:
+            self._stop_memory_resume()
+            self._queue_paused = False
+            self._run_paths = None
+            self._pass_config = None
+            self._resume_first_path = None
+            self._progress_card.finish(ok=False, completion_note="Нет записей для автоматического продолжения")
+            self._update_start_btn()
+            return
+        index, deferred = self._memory_candidate(indices)
+        if index is None:
+            self._memory_resume_candidate = None
+            self._memory_resume_samples = 0
+            probes_running = getattr(self._file_queue, "duration_probes_running", None)
+            if not deferred and probes_running is not None and not probes_running():
+                self._cancel_memory_resume("Длительность не определена. Продолжите вручную")
+                return
+            reason = "Ожидаю запас памяти" if deferred else "Ожидаю измерения длительности"
+            self._progress_card.wait_for_memory(reason)
+            return
+        path = self._file_queue.files[index]
+        if path != self._memory_resume_candidate:
+            self._memory_resume_candidate = path
+            self._memory_resume_samples = 0
+        self._memory_resume_samples += 1
+        self._progress_card.wait_for_memory("Проверяю, что запас памяти сохраняется")
+        if self._memory_resume_samples < _MEMORY_RESUME_SAMPLES:
+            return
+        # A separate reading just before launch closes the gap between gradual
+        # recovery and admission. No overrides or confirmation dialogs here.
+        if self._memory_candidate([index])[0] is None:
+            self._memory_resume_candidate = None
+            self._memory_resume_samples = 0
+            return
+        self._stop_memory_resume()
+        self._idle_timer.stop()
+        self._queue_paused = False
+        self._resume_first_path = None
+        self._run_paths.add(path)
+        logger.info("Запас памяти восстановился. Продолжаем: %s", path.name)
+        self._start_file(path, automatic=True)
+
     def _on_stop(self):
         if self._worker:
             self._worker.request_stop()
             self._progress_card.set_stopping()
             self._update_scheduling_controls()
+        else:
+            if self._memory_resume_timer.isActive():
+                logger.info("Автоматическое продолжение отменено пользователем")
+            self._cancel_memory_resume("Автоматическое ожидание остановлено")
 
     def _on_pause_after_current(self, requested: bool):
         if self._worker is not None and not self._queue_unsaved and not self._close_after_queue:
@@ -1338,8 +1514,11 @@ class MainWindow(QMainWindow):
             if self._speaker_jobs is not None:
                 self._on_speaker_error(self._active_index, reason)
             else:
-                self._deferred_active_path = self._active_path
+                path = self._active_path
+                self._deferred_active_path = path
                 self._record_issue(self._active_index, reason, source_before, deferred=True)
+                if path in self._memory_deferrals:
+                    self._memory_deferrals[path] += 1
                 self._save_queue()
         finally:
             if worker is not None:
@@ -1356,10 +1535,13 @@ class MainWindow(QMainWindow):
                       *, deferred: bool = False):
         path = self._file_queue.files[index]
         issue = queue_state.QueueIssue(stamp, reason, deferred)
+        current = issue.is_current(path)
         self._pending_completions.discard(path)
         if self._run_paths is not None:
+            if current and deferred and path in self._run_paths:
+                self._memory_deferrals.setdefault(path, 0)
             self._run_paths.discard(path)
-        if issue.is_current(path):
+        if current:
             self._queue_entries[path] = queue_state.QueueEntry(path, issue=issue)
             self._set_file_status(index, FileStatus.DEFERRED if deferred else FileStatus.ERROR, reason=reason)
         else:
@@ -1401,19 +1583,24 @@ class MainWindow(QMainWindow):
         self._active_source = None
         remaining = self._waiting_indices()
         memory_pause = False
-        if remaining and not (stopped or self._queue_unsaved or self._close_after_queue):
-            index = self._admit_next(remaining)
-            if index is not None:
-                self._start_file(self._file_queue.files[index])
-                return
-            memory_pause = not self._queue_unsaved
+        if not (stopped or self._queue_unsaved or self._close_after_queue):
+            if remaining:
+                index = self._admit_next(remaining)
+                if index is not None:
+                    self._start_file(self._file_queue.files[index])
+                    return
+            self._resume_first_path = self._deferred_active_path
+            waiting_for_memory = self._memory_resume_indices()
+            memory_pause = bool(waiting_for_memory) and not self._queue_unsaved
             if memory_pause:
-                self._resume_first_path = self._deferred_active_path
+                self._resume_first_path = self._file_queue.files[waiting_for_memory[0]]
 
-        self._queue_paused = bool(remaining) and (stopped or memory_pause)
+        self._queue_paused = memory_pause or (bool(remaining) and stopped)
         if not self._queue_paused:
             self._run_paths = None
-        self._pass_config = None
+            self._resume_first_path = None
+        if not memory_pause:
+            self._pass_config = None
         self._set_running(False)
         self._update_scheduling_controls()
 
@@ -1435,8 +1622,10 @@ class MainWindow(QMainWindow):
                 notes = "Обработка завершена · есть отложенные файлы"
             elif errors:
                 notes = "Обработка завершена · есть ошибки"
-        self._progress_card.finish(ok=ok, paused=paused, completion_note=notes,
-                                   pause_reason="Проверка памяти или длительности" if memory_pause else "")
+        if memory_pause:
+            self._begin_memory_resume("Ожидаю проверки памяти и длительности")
+        else:
+            self._progress_card.finish(ok=ok, paused=paused, completion_note=notes)
 
         summary = f"Итог: {done + text_ready + no_speech} из {total} обработано"
         if text_ready:
@@ -1449,7 +1638,9 @@ class MainWindow(QMainWindow):
             summary += f", отложено: {deferred}"
         if self._queue_unsaved:
             summary += ", очередь не сохранена"
-        if paused:
+        if memory_pause:
+            summary += f" · Автоматическое ожидание: {len(waiting_for_memory)}"
+        elif paused:
             summary += f" · На паузе, ожидают: {len(remaining)}"
         elif stopped and not pause_requested:
             summary += " (остановлено)"
@@ -1457,7 +1648,8 @@ class MainWindow(QMainWindow):
         self._toast(summary)
         logger.info(summary)
 
-        self._after_pass()
+        if not memory_pause:
+            self._after_pass()
 
     def _on_speaker_pass_finished(self, stopped: bool, pause_requested: bool):
         if self._file_queue.statuses[self._active_index] == FileStatus.PROCESSING:
@@ -1675,12 +1867,17 @@ class MainWindow(QMainWindow):
         self._start_btn.setEnabled(bool(self._file_queue.files) and self._worker is None
                                    and not self._queue_unsaved)
         has_completed = any(status in _FINISHED_STATUSES for status in self._file_queue.statuses)
-        self._start_btn.setText("Продолжить" if has_completed or self._queue_paused else "Запустить")
+        self._start_btn.setText("Продолжить" if has_completed or self._queue_paused else "Запустить очередь")
+        self._start_btn.setToolTip("Обработать ожидающие записи в очереди")
 
     def _update_retry_btn(self):
         available = self._worker is None and not self._queue_unsaved
-        self._retry_btn.setVisible(available and bool(self._file_queue.retry_indices()))
-        self._retry_selected_btn.setVisible(available and bool(self._checked_retry_indices()))
+        retry = len(self._file_queue.retry_indices())
+        marked = len(self._checked_retry_indices())
+        self._retry_btn.setText(f"Повторить сбои ({retry})")
+        self._retry_selected_btn.setText(f"Запустить отмеченные ({marked})")
+        self._retry_btn.setVisible(available and retry > 0)
+        self._retry_selected_btn.setVisible(available and marked > 0)
 
     def closeEvent(self, event):
         if self._worker is not None:
@@ -1714,33 +1911,35 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        self._stop_memory_resume()
         self._idle_timer.stop()
         self._save_splitter_state()
         self._audio.stop()
         self._unload_engine()
         event.accept()
 
+    def _layout_splitters(self):
+        return (
+            ("workspace_splitter_state", self._workspace_splitter),
+            ("queue_splitter_state", self._queue_splitter),
+            ("media_splitter_state", getattr(self, "_media_splitter", None)),
+        )
+
     def _restore_splitter_state(self):
-        """Re-apply the transcript/video divider position from last session."""
-        state = _load_config().get("media_splitter_state")
-        if not state:
-            return
-        try:
-            self._media_splitter.restoreState(
-                QByteArray.fromBase64(state.encode("ascii"))
-            )
-        except Exception as exc:
-            logger.debug("Не удалось восстановить размеры панелей: %s", exc)
+        cfg = _load_config()
+        for key, splitter in self._layout_splitters():
+            state = cfg.get(key)
+            if splitter is not None and isinstance(state, str):
+                try:
+                    splitter.restoreState(QByteArray.fromBase64(state.encode("ascii")))
+                except UnicodeEncodeError:
+                    logger.debug("Не удалось восстановить размеры панели: %s", key)
+        self._queue_toggle.setChecked(cfg.get("queue_panel_visible") is not False)
 
     def _save_splitter_state(self):
-        if not hasattr(self, "_media_splitter"):
-            return
-        try:
-            state = bytes(
-                self._media_splitter.saveState().toBase64()
-            ).decode("ascii")
-            cfg = _load_config()
-            cfg["media_splitter_state"] = state
-            _save_config(cfg)
-        except Exception as exc:
-            logger.debug("Не удалось сохранить размеры панелей: %s", exc)
+        cfg = _load_config()
+        for key, splitter in self._layout_splitters():
+            if splitter is not None:
+                cfg[key] = bytes(splitter.saveState().toBase64()).decode("ascii")
+        cfg["queue_panel_visible"] = self._queue_toggle.isChecked()
+        _save_config(cfg)

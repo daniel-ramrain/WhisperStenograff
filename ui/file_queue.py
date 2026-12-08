@@ -12,7 +12,7 @@ from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEasingCurve, QModelIndex, QProcess, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal,
+    QEasingCurve, QModelIndex, QProcess, QSignalBlocker, Qt, QTimer, QUrl, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
@@ -382,6 +382,9 @@ class FileQueuePanel(QWidget):
         proc.deleteLater()
         self._start_next_probe()
 
+    def duration_probes_running(self) -> bool:
+        return bool(self._procs or self._probe_queue)
+
     def duration_stats(self, indices: list[int]) -> tuple[float, int]:
         """Return the largest known duration and the number of unknown queue entries."""
         longest = 0.0
@@ -572,8 +575,14 @@ class FileQueuePanel(QWidget):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
+        self.add_drop_urls(event.mimeData().urls())
+        event.acceptProposedAction()
+
+    def add_drop_urls(self, urls: list[QUrl]) -> bool:
+        """Add dropped local media from the queue or window and report whether it grew."""
+        initial_count = len(self._files)
         paths = []
-        for url in event.mimeData().urls():
+        for url in urls:
             if not url.isLocalFile():
                 continue
             p = Path(url.toLocalFile())
@@ -589,7 +598,7 @@ class FileQueuePanel(QWidget):
                 except OSError as exc:
                     logger.warning("Не удалось прочитать папку %s: %s", p, exc)
         self.add_paths(paths)
-        event.acceptProposedAction()
+        return len(self._files) > initial_count
 
     def _on_add_files(self):
         exts = " ".join(f"*{e}" for e in sorted(SUPPORTED_EXTENSIONS))

@@ -877,3 +877,109 @@ def test_running_memory_check_cancels_only_after_repeated_pressure(window, gated
     assert gated_engine.calls == [a, b]
     assert w._file_queue.statuses == [FileStatus.DEFERRED, FileStatus.DONE]
     assert queue_state.load_queue()[0].issue.deferred
+
+@pytest.mark.parametrize("wait_for_memory", [True, False])
+def test_initial_memory_dialog_can_wait_without_ignoring_cancel(
+    window, tmp_path, sample_result, monkeypatch, wait_for_memory,
+):
+    import torch
+
+    from ui.hardware import MemoryInfo
+
+    w = window
+    path = media(tmp_path, "only.wav")
+    w._file_queue.add_paths([path])
+    configure_memory_admission(w, monkeypatch, [7.0], [1.0])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    w._device.setCurrentText("cuda")
+    w._memory_timer.setInterval(60_000)
+    monkeypatch.setattr(w, "_preflight_ok", main_window.MainWindow._preflight_ok.__get__(w))
+    readings = iter([1.0, 1.0, 6.0, 6.0, 6.0, 1.0, 6.0, 6.0, 6.0, 6.0])
+    monkeypatch.setattr(main_window, "get_memory_info", lambda **kwargs: MemoryInfo(
+        True, ram_total_gb=16, ram_free_gb=8.0, vram_total_gb=8, vram_free_gb=next(readings),
+    ))
+    calls = []
+
+    class Engine:
+        def run(self, media_path, config, **kwargs):
+            calls.append((media_path, config.device, config.batch_size))
+            return sample_result
+
+    monkeypatch.setattr(w, "_ensure_engine", Engine)
+    original_exec = QMessageBox.exec
+
+    def choose_dialog(box):
+        caption = "Ждать освобождения памяти" if wait_for_memory else "Отмена"
+        button = next(button for button in box.buttons() if button.text() == caption)
+        QTimer.singleShot(0, button.click)
+        return original_exec(box)
+
+    monkeypatch.setattr(QMessageBox, "exec", choose_dialog)
+    w._on_start()
+    assert w._worker is None
+    assert w._memory_resume_timer.isActive() == wait_for_memory
+    if not wait_for_memory:
+        w._check_memory_resume()
+        assert calls == []
+        return
+
+    for _ in range(main_window._MEMORY_RESUME_SAMPLES):
+        w._check_memory_resume()
+    assert calls == []  # the separate final VRAM sample dropped below the budget
+    for _ in range(main_window._MEMORY_RESUME_SAMPLES):
+        w._check_memory_resume()
+    wait_for(lambda: w._worker is None)
+    assert calls == [(path, "cuda", 1)]
+    assert w._file_queue.statuses == [FileStatus.TEXT_READY]
+    assert not w._memory_resume_timer.isActive()
+
+
+@pytest.mark.parametrize("stop_waiting", [False, True])
+def test_auto_resume_is_bounded_and_stays_within_selected_files(
+    window, tmp_path, monkeypatch, stop_waiting,
+):
+    w = window
+    failing, untouched = [media(tmp_path, name) for name in ("memory.wav", "outside.wav")]
+    w._file_queue.add_paths([failing, untouched])
+    configure_memory_admission(w, monkeypatch, [7.0, 7.0], [4.5])
+    calls = []
+
+    class Engine:
+        def run(self, path, config, **kwargs):
+            calls.append((path, config.batch_size))
+            raise MemoryError("allocation failure")
+
+    monkeypatch.setattr(w, "_ensure_engine", Engine)
+    w._file_queue.set_checked_paths([failing])
+    w._on_retry_selected()
+    wait_for(lambda: w._worker is None)
+    assert w._memory_resume_timer.isActive()
+    assert [entry.issue is not None for entry in queue_state.load_queue()] == [True, False]
+    if stop_waiting:
+        w._progress_card._cancel_btn.click()
+    for _ in range(main_window._MEMORY_RESUME_SAMPLES):
+        w._check_memory_resume()
+    wait_for(lambda: w._worker is None)
+    w._check_memory_resume()
+    assert calls == [(failing, 1)] * (1 if stop_waiting else 2)
+    assert w._file_queue.statuses == [FileStatus.DEFERRED, FileStatus.PENDING]
+    assert not w._memory_resume_timer.isActive()
+
+
+@pytest.mark.parametrize("hard_stop", [False, True])
+def test_manual_pause_or_stop_leaves_no_automatic_wait(window, gated_engine, tmp_path, hard_stop):
+    w = window
+    a, b = [media(tmp_path, name) for name in ("first.wav", "second.wav")]
+    w._file_queue.add_paths([a, b])
+    w._on_start()
+    wait_for(lambda: gated_engine.calls == [a])
+    if hard_stop:
+        w._on_stop()
+    else:
+        w._on_pause_after_current(True)
+    gated_engine.release.set()
+    wait_for(lambda: w._worker is None)
+    assert not w._memory_resume_timer.isActive()
+    w._check_memory_resume()
+    assert gated_engine.calls == [a]
+    assert w._file_queue.statuses[-1] == FileStatus.PENDING

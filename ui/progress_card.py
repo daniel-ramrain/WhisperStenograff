@@ -111,6 +111,7 @@ class ProgressCard(QFrame):
         self._file_label.setText("")
         self._file_label.setToolTip("")
         self._eta_label.setText("")
+        self._cancel_btn.setText("Отменить файл")
         self._cancel_btn.setVisible(False)
         self._stopping = False
         self.set_pause_control(False)
@@ -187,6 +188,13 @@ class ProgressCard(QFrame):
                                  "Отмена текущего файла…")
         self._cancel_btn.setEnabled(after_file)
         self._eta_label.setText("")
+
+    def wait_for_memory(self, reason: str):
+        self._status.setText(f"На паузе · {reason}")
+        self._file_label.setText("Очередь продолжится автоматически после проверки.")
+        self._cancel_btn.setText("Остановить ожидание")
+        self._cancel_btn.setVisible(True)
+        self._cancel_btn.setEnabled(True)
 
     def finish(self, ok: bool = True, *, paused: bool = False, pause_reason: str = "",
                completion_note: str = ""):
