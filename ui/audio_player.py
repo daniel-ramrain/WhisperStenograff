@@ -93,6 +93,10 @@ class AudioPlayer(QWidget):
         transport.addWidget(self._dur_label)
 
         outer.addLayout(transport)
+        self._error_label = QLabel()
+        self._error_label.setWordWrap(True)
+        self._error_label.hide()
+        outer.addWidget(self._error_label)
 
         if AUDIO_AVAILABLE:
             self._player = QMediaPlayer(self)
@@ -119,6 +123,7 @@ class AudioPlayer(QWidget):
             return
         self._pending_start_ms = None
         self._selected_path = path
+        self._error_label.hide()
         if not self._player.source().isEmpty():
             self._player.stop()
             self._player.setSource(QUrl())
@@ -142,6 +147,14 @@ class AudioPlayer(QWidget):
 
     def _on_error(self, error, error_string: str = ""):
         logger.error("Ошибка плеера (QMediaPlayer): %s — %s", error, error_string)
+        if self._selected_path is None or self._player.source() != QUrl.fromLocalFile(str(self._selected_path)):
+            return
+        self._pending_start_ms = None
+        message = ("Не удалось воспроизвести запись. Проверьте формат и целостность файла."
+                   if error == QMediaPlayer.Error.FormatError
+                   else "Не удалось воспроизвести запись. Подробности есть в журнале.")
+        self._error_label.setText(message)
+        self._error_label.show()
 
     def play_from(self, seconds: float):
         if not AUDIO_AVAILABLE or self._selected_path is None:
@@ -150,6 +163,9 @@ class AudioPlayer(QWidget):
         url = QUrl.fromLocalFile(str(self._selected_path))
         status = self._player.mediaStatus()
         if self._player.source() != url or status == QMediaPlayer.MediaStatus.InvalidMedia:
+            if self._player.source() == url:
+                self._player.setSource(QUrl())
+            self._error_label.hide()
             self._pending_start_ms = start
             logger.info("Плеер: загружаю превью %s", self._selected_path.name)
             self._video.setVisible(is_video_file(self._selected_path))

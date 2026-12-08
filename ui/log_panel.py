@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtWidgets import QVBoxLayout, QWidget, QPlainTextEdit
 
 
@@ -45,10 +45,25 @@ class LogPanel(QWidget):
         self._log_view = QPlainTextEdit()
         self._log_view.setReadOnly(True)
         self._log_view.setMaximumBlockCount(5000)
-        self._log_view.setFixedHeight(150)
+        self._log_view.setMaximumHeight(88)
         layout.addWidget(self._log_view)
 
         self._bridge.message.connect(self.append_log)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.window().installEventFilter(self)
+        self._fit_height()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize and watched is self.window():
+            self._fit_height()
+        return super().eventFilter(watched, event)
+
+    def _fit_height(self):
+        # Leave space for the transcript on laptops; a taller window shows more lines.
+        height = min(150, max(62, (self.window().height() - 510) // 3))
+        self._log_view.setFixedHeight(height)
 
     @property
     def log_handler(self) -> QtLogHandler:

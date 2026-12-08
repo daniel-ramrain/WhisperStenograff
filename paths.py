@@ -11,6 +11,7 @@ Covered caches:
 """
 
 import os
+import tempfile
 import warnings
 from pathlib import Path
 
@@ -21,22 +22,36 @@ MODELS_CACHE = ROOT / "models-cache"
 def setup_cache_dirs() -> Path:
     hf = MODELS_CACHE / "huggingface"
     torch_home = MODELS_CACHE / "torch"
-    for p in (MODELS_CACHE, hf, torch_home):
+    scratch = ROOT / "tmp"
+    for p in (MODELS_CACHE, hf, torch_home, scratch):
         p.mkdir(parents=True, exist_ok=True)
 
-    # setdefault: if the launcher already exported these, keep its values
-    # (they point to the same place anyway). Note: TRANSFORMERS_CACHE is
-    # intentionally omitted — it is deprecated and HF_HOME already covers it,
-    # so setting it would only trigger a noisy FutureWarning.
-    defaults = {
+    # Apply the same layout on direct Python startup and after the launcher.
+    # TRANSFORMERS_CACHE preserves the existing launcher's alignment-model cache.
+    local_env = {
         "HF_HOME": str(hf),
+        "HF_HUB_CACHE": str(hf / "hub"),
         "HUGGINGFACE_HUB_CACHE": str(hf / "hub"),
+        "HF_XET_CACHE": str(hf / "xet"),
+        "HF_ASSETS_CACHE": str(hf / "assets"),
+        "HF_MODULES_CACHE": str(hf / "modules"),
+        "HF_TOKEN_PATH": str(hf / "token"),
+        "TRANSFORMERS_CACHE": str(hf),
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "PYANNOTE_METRICS_ENABLED": "false",
         "TORCH_HOME": str(torch_home),
+        "TORCHINDUCTOR_CACHE_DIR": str(torch_home / "inductor"),
+        "CUDA_CACHE_PATH": str(MODELS_CACHE / "cuda"),
         "XDG_CACHE_HOME": str(MODELS_CACHE),
+        "MPLCONFIGDIR": str(MODELS_CACHE / "matplotlib"),
+        "NUMBA_CACHE_DIR": str(MODELS_CACHE / "numba"),
         "HF_HUB_DISABLE_SYMLINKS_WARNING": "1",
+        "TMPDIR": str(scratch),
+        "TEMP": str(scratch),
+        "TMP": str(scratch),
     }
-    for key, value in defaults.items():
-        os.environ.setdefault(key, value)
+    os.environ.update(local_env)
+    tempfile.tempdir = str(scratch)
     return MODELS_CACHE
 
 

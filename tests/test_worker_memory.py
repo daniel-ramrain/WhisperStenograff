@@ -80,17 +80,17 @@ def test_smaller_batch_is_only_used_during_asr(tmp_path, step, progress, batch):
 
 
 @pytest.mark.parametrize("second_succeeds", [True, False])
-def test_smaller_batch_retry_only_runs_once(tmp_path, second_succeeds):
+def test_smaller_batch_retries_down_to_one_only_if_needed(tmp_path, second_succeeds):
     path = tmp_path / "audio.wav"
     path.touch()
     config = TranscribeConfig(batch_size=8)
     worker = TranscribeWorker()
     second = (lambda **_: TranscribeResult()) if second_succeeds else fail_at(MemoryError())
-    engine = FakeEngine(fail_at(MemoryError()), second)
+    engine = FakeEngine(fail_at(MemoryError()), second, *(fail_at(MemoryError()) for _ in range(3)))
     events = collect(worker)
     worker.setup([path], config, engine=engine, wait_for_save=True, retry_smaller_batch=True)
     worker.run()
-    assert [batch for _, batch in engine.calls] == [8, 4]
+    assert [batch for _, batch in engine.calls] == ([8, 4] if second_succeeds else [8, 4, 3, 2, 1])
     assert config.batch_size == 8
     assert [kind for kind, *_ in events] == ["result" if second_succeeds else "memory"]
     assert engine.unloads == (0 if second_succeeds else 1)

@@ -4,6 +4,7 @@ import time
 import wave
 
 import pytest
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication
 
@@ -32,6 +33,8 @@ def transport(request, app):
     widget.set_source(None)
     widget.close()
     widget.deleteLater()
+    QCoreApplication.sendPostedEvents(widget, QEvent.Type.DeferredDelete)
+    app.processEvents()
 
 
 @pytest.fixture
@@ -103,3 +106,16 @@ def test_selecting_next_file_waits_for_explicit_play(transport, clips, wait_unti
     wait_for(lambda: player.playbackState() == player.PlaybackState.PlayingState)
     assert player.source().toLocalFile() == clips[1].as_posix()
     assert player.position() < 1500
+
+
+def test_failed_preview_explains_the_error_and_next_file_can_play(transport, clips, tmp_path):
+    invalid = tmp_path / "invalid.mp3"
+    invalid.write_bytes(b"synthetic invalid audio")
+    transport.set_source(invalid)
+    transport._play_btn.click()
+    wait_for(lambda: not transport._error_label.isHidden())
+    assert "воспроизвести" in transport._error_label.text()
+    transport.set_source(clips[0])
+    assert transport._error_label.isHidden()
+    transport._play_btn.click()
+    wait_for(lambda: transport._player.playbackState() == transport._player.PlaybackState.PlayingState)

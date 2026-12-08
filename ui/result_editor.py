@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QBrush
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QWidget, QTableWidget, QTableWidgetItem,
     QAbstractItemDelegate, QAbstractItemView, QHeaderView, QLabel, QLineEdit,
-    QPushButton, QInputDialog, QStackedWidget,
+    QPushButton, QInputDialog, QStackedWidget, QMenu, QSizePolicy,
 )
 
 from transcribe import TranscribeResult
@@ -54,6 +54,7 @@ class ResultEditor(QWidget):
         self._highlight_row: int = -1
         self._source_path: Path | None = None
         self._dirty = False
+        self._preview = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -61,7 +62,7 @@ class ResultEditor(QWidget):
 
         self._header = QLabel("Транскрипт")
         self._header.setTextFormat(Qt.TextFormat.PlainText)
-        self._header.setWordWrap(True)
+        self._header.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._header.setObjectName("heading")
         layout.addWidget(self._header)
 
@@ -83,7 +84,7 @@ class ResultEditor(QWidget):
         content = QWidget()
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(6)
+        content_layout.setSpacing(4)
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
@@ -96,12 +97,23 @@ class ResultEditor(QWidget):
         content_layout.addLayout(toolbar)
 
         self._chips = QHBoxLayout()
+        self._chips.setContentsMargins(0, 0, 0, 0)
         self._chips.setSpacing(6)
         self._chips_container = QWidget()
         self._chips_container.setLayout(self._chips)
-        content_layout.addWidget(self._chips_container)
+        toolbar.addWidget(self._chips_container)
+        self._all_speakers = QPushButton("Спикеры")
+        self._all_speakers.setToolTip("Выберите спикера для переименования")
+        self._speaker_menu = QMenu(self._all_speakers)
+        self._all_speakers.setMenu(self._speaker_menu)
+        self._all_speakers.hide()
+        toolbar.addWidget(self._all_speakers)
 
         self._table = QTableWidget()
+        self._table.setStyleSheet("""
+            QTableWidget::item { padding: 3px 6px; }
+            QHeaderView::section { padding: 4px; }
+        """)
         self._table.setColumnCount(3)
         self._table.setHorizontalHeaderLabels(["Время", "Спикер", "Текст"])
         self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -164,6 +176,15 @@ class ResultEditor(QWidget):
             if 0 <= row < len(segments) and 0 <= column < self._table.columnCount():
                 self._table.setCurrentCell(row, column)
 
+    def set_preview(self, enabled: bool):
+        if not hasattr(self, "_normal_edit_triggers"):
+            self._normal_edit_triggers = self._table.editTriggers()
+        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers
+                                    if enabled else self._normal_edit_triggers)
+        self._preview = enabled
+        self._fit_speaker_controls()
+        self._table.setColumnHidden(1, enabled)
+
     def clear(self):
         self.set_file_status("", "")
 
@@ -174,6 +195,7 @@ class ResultEditor(QWidget):
         self._dirty = False
         self._table.setRowCount(0)
         self._header.setText(filename or "Транскрипт")
+        self._header.setToolTip(self._header.text())
         self._empty_hint.setTextFormat(Qt.TextFormat.PlainText if status else Qt.TextFormat.RichText)
         self._empty_hint.setText(status or _EMPTY_HINT)
         self._speaker_colors.clear()
@@ -196,6 +218,7 @@ class ResultEditor(QWidget):
         self._header.setText(" · ".join(part for part in (
             title, details, "Есть правки" if self._dirty else "",
         ) if part))
+        self._header.setToolTip(self._header.text())
 
     def current_cell(self) -> tuple[int, int] | None:
         index = self._table.currentIndex()
@@ -297,6 +320,7 @@ class ResultEditor(QWidget):
             item.setForeground(QBrush(QColor(color)))
 
     def _clear_chips(self):
+        self._speaker_menu.clear()
         while self._chips.count():
             child = self._chips.takeAt(0)
             if child.widget():
@@ -306,6 +330,8 @@ class ResultEditor(QWidget):
         self._clear_chips()
         speakers = sorted(self._speaker_colors.keys())
         for sp in speakers:
+            action = self._speaker_menu.addAction(sp.replace("&", "&&"))
+            action.triggered.connect(lambda _=False, name=sp: self._rename_speaker(name))
             chip = QPushButton(sp)
             chip.setObjectName("speakerChip")
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -318,6 +344,19 @@ class ResultEditor(QWidget):
             chip.clicked.connect(lambda _=False, name=sp: self._rename_speaker(name))
             self._chips.addWidget(chip)
         self._chips.addStretch()
+        self._all_speakers.setText(f"Спикеры ({len(speakers)})")
+        self._fit_speaker_controls()
+
+    def _fit_speaker_controls(self):
+        show = bool(self._speaker_colors) and not self._preview
+        # Preserve a usable search field even with long names or many speakers.
+        use_menu = self._chips.sizeHint().width() + 170 > self.width()
+        self._chips_container.setVisible(show and not use_menu)
+        self._all_speakers.setVisible(show and use_menu)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_speaker_controls()
 
     def _refresh_speakers(self):
         speakers = dict.fromkeys(segment.speaker for segment in self._result.segments)

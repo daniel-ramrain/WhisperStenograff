@@ -3,10 +3,26 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
-from transcribe import Segment, TranscribeResult
 from ui.queue_state import atomic_write_json, read_diarization_pending
+
+if TYPE_CHECKING:
+    from transcribe import Segment, TranscribeResult
+
+
+@contextmanager
+def _atomic_output(path: Path):
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        yield temporary
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _ts(seconds: float) -> str:
@@ -26,18 +42,21 @@ def _ts_short(seconds: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
-def export_txt(result: TranscribeResult, path: Path) -> Path:
-    with open(path, "w", encoding="utf-8") as f:
+def format_segment_text(seg: Segment) -> str:
+    return f"[{_ts_short(seg.start)} - {_ts_short(seg.end)}] {seg.speaker}: {seg.text}"
+
+
+def export_txt(result: TranscribeResult, path: Path, *, user_note: str | None = None) -> Path:
+    with _atomic_output(path) as temporary, temporary.open("w", encoding="utf-8") as f:
+        if user_note:
+            f.write(f"Примечание к записи:\n{user_note}\n\nРасшифровка:\n")
         for seg in result.segments:
-            f.write(
-                f"[{_ts_short(seg.start)} - {_ts_short(seg.end)}] "
-                f"{seg.speaker}: {seg.text}\n"
-            )
+            f.write(format_segment_text(seg) + "\n")
     return path
 
 
 def export_srt(result: TranscribeResult, path: Path) -> Path:
-    with open(path, "w", encoding="utf-8") as f:
+    with _atomic_output(path) as temporary, temporary.open("w", encoding="utf-8") as f:
         for i, seg in enumerate(result.segments, 1):
             f.write(f"{i}\n")
             f.write(f"{_ts(seg.start)} --> {_ts(seg.end)}\n")
@@ -45,7 +64,24 @@ def export_srt(result: TranscribeResult, path: Path) -> Path:
     return path
 
 
-def export_json(result: TranscribeResult, path: Path, *, source_path: Path | None = None) -> Path:
+def export_json(result: TranscribeResult, path: Path, *, source_path: Path | None = None,
+                user_note: str | None = None) -> Path:
+    data = _json_payload(result, source_path)
+    if user_note:
+        data["user_note"] = user_note
+    atomic_write_json(path, data, indent=2)
+    return path
+
+
+def save_editor_json(result: TranscribeResult, path: Path, *, source_path: Path, auto_speakers: bool) -> None:
+    """Keep the text and its requested next step in the same atomic local write."""
+    data = _json_payload(result, source_path)
+    if data["diarization_pending"]:
+        data["auto_speakers"] = auto_speakers
+    atomic_write_json(path, data, indent=2)
+
+
+def _json_payload(result: TranscribeResult, source_path: Path | None) -> dict:
     no_speech = result.no_speech
     data = {
         "status": "no_speech" if no_speech else "done",
@@ -66,11 +102,13 @@ def export_json(result: TranscribeResult, path: Path, *, source_path: Path | Non
     }
     if source_path is not None:
         data["source_path"] = str(source_path.resolve())
-    atomic_write_json(path, data, indent=2)
-    return path
+        data["source_file"] = source_path.name
+    return data
 
 
 def load_json_result(path: Path) -> TranscribeResult:
+    from transcribe import Segment, TranscribeResult
+
     data = json.loads(path.read_text(encoding="utf-8"))
     result = TranscribeResult(
         segments=[Segment(**segment) for segment in data["segments"]],
@@ -82,7 +120,7 @@ def load_json_result(path: Path) -> TranscribeResult:
     return result
 
 
-def export_docx(result: TranscribeResult, path: Path) -> Path:
+def export_docx(result: TranscribeResult, path: Path, *, user_note: str | None = None) -> Path:
     from docx import Document
     from docx.shared import Pt, RGBColor
     from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -109,6 +147,11 @@ def export_docx(result: TranscribeResult, path: Path) -> Path:
 
     doc.add_paragraph()
 
+    if user_note:
+        doc.add_heading("Примечание к записи", level=2)
+        doc.add_paragraph(user_note)
+        doc.add_heading("Расшифровка", level=2)
+
     if result.no_speech:
         doc.add_paragraph("Речь не обнаружена.")
 
@@ -129,16 +172,17 @@ def export_docx(result: TranscribeResult, path: Path) -> Path:
         text_run = para.add_run(seg.text)
         text_run.font.size = Pt(11)
 
-    doc.save(str(path))
+    with _atomic_output(path) as temporary:
+        doc.save(str(temporary))
     return path
 
 
 def export_all(result: TranscribeResult, output_dir: Path, stem: str, *,
-               source_path: Path | None = None) -> dict[str, Path]:
+               source_path: Path | None = None, user_note: str | None = None) -> dict[str, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     return {
-        "txt": export_txt(result, output_dir / f"{stem}.txt"),
+        "txt": export_txt(result, output_dir / f"{stem}.txt", user_note=user_note),
         "srt": export_srt(result, output_dir / f"{stem}.srt"),
-        "docx": export_docx(result, output_dir / f"{stem}.docx"),
-        "json": export_json(result, output_dir / f"{stem}.json", source_path=source_path),
+        "docx": export_docx(result, output_dir / f"{stem}.docx", user_note=user_note),
+        "json": export_json(result, output_dir / f"{stem}.json", source_path=source_path, user_note=user_note),
     }

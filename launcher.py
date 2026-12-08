@@ -19,6 +19,7 @@ import time
 import traceback
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 # When frozen by PyInstaller the exe runs from a temp dir; make sure the
 # sibling cli_anim.py (next to the exe) is importable so the install
@@ -309,10 +310,14 @@ def redirect_all_temp():
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         # Keep these in sync with paths.py so models live in the project folder.
         "HF_HOME": str(hf),
+        "HF_HUB_CACHE": str(hf / "hub"),
         "HUGGINGFACE_HUB_CACHE": str(hf / "hub"),
         "TRANSFORMERS_CACHE": str(hf),
         "TORCH_HOME": str(torch_home),
+        "CUDA_CACHE_PATH": str(models / "cuda"),
         "XDG_CACHE_HOME": str(models),
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "PYANNOTE_METRICS_ENABLED": "false",
         "HF_HUB_DISABLE_SYMLINKS_WARNING": "1",
     }
     for k, v in overrides.items():
@@ -321,22 +326,6 @@ def redirect_all_temp():
     log(f"  TMP = {TMP_DIR}")
     log(f"  pip-cache = {CACHE_DIR}")
     log(f"  models = {models}")
-
-
-def cleanup_temp():
-    if not TMP_DIR.exists():
-        return
-    try:
-        for item in TMP_DIR.iterdir():
-            try:
-                if item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-                elif item.is_file() and item.suffix in (".tmp", ".whl"):
-                    item.unlink(missing_ok=True)
-            except OSError:
-                pass
-    except OSError:
-        pass
 
 
 def step_done(name: str) -> bool:
@@ -356,12 +345,15 @@ def run_pip(args: list[str], desc: str, check: bool = True) -> int:
         cmd += PIP_NET_ARGS
     log(f"  $ {' '.join(cmd)}")
 
-    proc = subprocess.Popen(
-        cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", bufsize=1,
-    )
-    _stream_process(proc, desc)
-    cleanup_temp()
+    scratch = TMP_DIR / "installer"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="pip-", dir=scratch, ignore_cleanup_errors=True) as work:
+        env = dict(os.environ, TMP=work, TEMP=work, TMPDIR=work, PIP_BUILD=str(Path(work) / "build"))
+        with subprocess.Popen(
+            cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+        ) as proc:
+            _stream_process(proc, desc)
 
     if check and proc.returncode != 0:
         log("")

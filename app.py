@@ -3,7 +3,6 @@
 import sys
 import os
 import logging
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -17,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import paths  # noqa: F401  # redirect model caches into the project folder
 
-from ui.app_logging import setup_logging, install_qt_message_handler
+from ui.app_logging import install_action_logging, setup_logging, install_qt_message_handler
 
 LOG_FILE = setup_logging()
 logger = logging.getLogger(__name__)
@@ -32,8 +31,8 @@ ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
 APP_ICON = ROOT / "assets" / "app.ico"
 SPLASH_IMG = ROOT / "logo_stenograf.png"
-# Single-instance lock lives in the system temp dir (not the project folder).
-_LOCK_PATH = Path(tempfile.gettempdir()) / "whisperstenograff.lock"
+# Each portable installation guards its own queue and recording cards.
+_LOCK_PATH = ROOT / "tmp" / "whisperstenograff.lock"
 # Module-level reference so the lock is held for the whole app lifetime.
 _instance_lock: QLockFile | None = None
 
@@ -70,9 +69,8 @@ def _log_hardware_and_recommendation():
             rec = assess_config(cfg, mem)
             if not rec.fits:
                 logger.warning(
-                    "Текущие настройки могут не уместиться в память "
-                    "(нужно ≈%.1f ГБ, доступно ≈%.1f ГБ). Перед запуском будет "
-                    "предложено понизить нагрузку.",
+                    "Оценка до добавления записей: нужно ≈%.1f ГБ, доступно с резервом ≈%.1f ГБ. "
+                    "Очередь перепроверит память для каждого файла.",
                     rec.needed_gb, rec.budget_gb,
                 )
     except Exception as exc:
@@ -82,9 +80,7 @@ def _log_hardware_and_recommendation():
 def _acquire_single_instance() -> bool:
     """Return True if we got the lock; False if another copy is already running.
 
-    Prevents the user from launching several copies during the (slow) startup —
-    each copy loads PyTorch and needs several GB of RAM, which together exhausts
-    memory and triggers "файл подкачки слишком мал" (WinError 1455).
+    Only one process should own this installation's queue and model sessions.
     """
     global _instance_lock
     lock = QLockFile(str(_LOCK_PATH))
@@ -107,7 +103,7 @@ def _make_splash() -> QSplashScreen:
         pix.fill(QColor("#181825"))
     splash = QSplashScreen(pix)
     splash.showMessage(
-        "Загрузка библиотек и моделей…\nПервый запуск может занять до минуты.",
+        "Открываем Стенограф…",
         Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter,
         QColor("#cdd6f4"),
     )
@@ -120,8 +116,10 @@ def main():
     _set_windows_app_id()
 
     app = QApplication(sys.argv)
+    install_action_logging(app)
     install_qt_message_handler()
     app.setApplicationName("WhisperStenograff")
+    app.setApplicationVersion("1.5.0")
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_THEME)
     if APP_ICON.exists():
@@ -139,21 +137,23 @@ def main():
         )
         sys.exit(0)
 
-    if not CONFIG_PATH.exists():
-        logger.info("config.json не найден — запуск мастера настройки")
-        from ui.setup_wizard import SetupWizard
-        wizard = SetupWizard()
-        result = wizard.exec()
-        if result:
-            wizard.save_config()
-            logger.info("Мастер настройки завершён, конфигурация сохранена")
-        else:
-            logger.info("Мастер настройки отменён, выход")
-            sys.exit(0)
-
     splash = _make_splash()
     splash.show()
     app.processEvents()
+
+    if not CONFIG_PATH.exists():
+        from ui.hardware import cuda_device_available
+        from ui.queue_state import atomic_write_json
+        from ui.settings_dialog import DEFAULTS
+
+        initial = dict(DEFAULTS)
+        if not cuda_device_available():
+            initial.update(device="cpu", compute_type="int8")
+        try:
+            atomic_write_json(CONFIG_PATH, initial, indent=2)
+        except OSError as exc:
+            logger.warning("Не удалось сохранить начальные параметры: %s", exc)
+        logger.info("Первый запуск · открываем экран добавления записей")
 
     _log_hardware_and_recommendation()
 

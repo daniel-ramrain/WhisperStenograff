@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QToolButton
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QToolButton
 
 
 class CollapsibleSection(QWidget):
@@ -28,11 +28,17 @@ class CollapsibleSection(QWidget):
         )
         self._toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self._toggle.clicked.connect(self._on_toggle)
-        layout.addWidget(self._toggle)
+        self._header = QHBoxLayout()
+        self._header.addWidget(self._toggle)
+        self._header.addStretch()
+        layout.addLayout(self._header)
 
         self._content = content
         self._content.setVisible(not collapsed)
         layout.addWidget(self._content)
+
+    def add_header_action(self, widget: QWidget):
+        self._header.addWidget(widget)
 
     def _on_toggle(self, checked: bool):
         self._content.setVisible(checked)

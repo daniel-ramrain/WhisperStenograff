@@ -28,8 +28,8 @@ def window(tmp_path, monkeypatch):
     monkeypatch.setattr(queue_state, "_STATE_PATH", tmp_path / "queue.json")
     monkeypatch.setattr(FileQueuePanel, "_find_ffprobe", staticmethod(lambda: None))
     w = main_window.MainWindow()
-    monkeypatch.setattr(w, "_preflight_ok", lambda _indices, **options: True)
-    monkeypatch.setattr(w, "_memory_candidate", lambda indices: (indices[0], []))
+    w._show_workspace()
+    monkeypatch.setattr(w, "_memory_candidate", lambda indices, **options: (indices[0], []))
     w._run_output_dir = output
     w.show()
     app.processEvents()
@@ -51,12 +51,27 @@ def media(tmp_path, name):
     return path
 
 
+def test_unavailable_cuda_persists_all_failed_rows_in_one_write(window, tmp_path, monkeypatch):
+    from ui.hardware import MemoryInfo
+    files = [media(tmp_path, f"clip-{i}.wav") for i in range(8)]
+    window._file_queue.add_paths(files, animate=False)
+    window._change_settings(None, {"device": "cuda"})
+    monkeypatch.setattr(main_window, "get_memory_info", lambda **options: MemoryInfo(False))
+    writes = []
+    monkeypatch.setattr(queue_state, "save_queue", lambda entries: writes.append(list(entries)) or True)
+    actual = main_window.MainWindow._memory_candidate(window, list(range(len(files))))
+    assert actual == (None, [])
+    assert len(writes) == 1
+    assert all(entry.issue and "CUDA" in entry.issue.reason for entry in writes[0])
+    assert window._file_queue.statuses == [FileStatus.ERROR] * len(files)
+
+
 @pytest.mark.parametrize("background", [False, True])
 def test_finishing_another_file_preserves_live_edit_and_manual_export(
     window, tmp_path, sample_result, background,
 ):
     w = window
-    w._background_cpu = background
+    w._change_settings(None, {"background_cpu": background})
     a, b = media(tmp_path, "A.wav"), media(tmp_path, "B.wav")
     queue = w._file_queue
     queue.add_paths([a, b])
@@ -93,7 +108,7 @@ def test_finishing_another_file_preserves_live_edit_and_manual_export(
     for extension, check in w._format_checks.items():
         check.setChecked(extension == "txt")
     w._on_export_all()
-    assert "Исправление без Enter" in archive.with_suffix(".txt").read_text(encoding="utf-8")
+    assert "Исправление без Enter" in (w._run_output_dir / "A.txt").read_text(encoding="utf-8")
     assert archive.read_bytes() == original
     assert w._queue_entries[a].completion.is_current(a)
     queue.select_file(1)
@@ -103,6 +118,7 @@ def test_finishing_another_file_preserves_live_edit_and_manual_export(
     w._on_save_result()
     assert "Есть правки" not in w._result_editor._header.text()
     reopened = main_window.MainWindow()
+    reopened._show_workspace()
     try:
         reopened._file_queue.select_file(0)
         assert reopened._result_editor._table.item(1, 2).text() == "Исправление без Enter"
@@ -152,6 +168,7 @@ def test_restored_queue_opens_archived_silence_on_click(window, tmp_path):
     window._on_file_finished(0, TranscribeResult(), queue_state.file_fingerprint(a))
 
     reopened = main_window.MainWindow()
+    reopened._show_workspace()
     try:
         assert reopened._file_queue.statuses == [FileStatus.NO_SPEECH, FileStatus.PENDING]
         assert reopened._open_path is None
@@ -196,8 +213,8 @@ def test_speaker_recalculation_preserves_edits_and_uses_saved_timestamps(
             return replace(result, segments=segments)
 
     monkeypatch.setattr(w, "_ensure_engine", Engine)
-    w._diarize_check.setChecked(False)
-    archive = w._queue_entries[path].completion.json_path
+    w._change_settings(None, {"diarize": False})
+    archive = w._run_output_dir / f"{path.stem}.json"
     before = archive.read_bytes()
     assert w._rediarize_btn.isEnabled()
     w._on_rediarize()
@@ -217,6 +234,7 @@ def test_speaker_recalculation_preserves_edits_and_uses_saved_timestamps(
     assert table.item(0, 1).text() == "SPEAKER_05"
     assert archive.read_bytes() == before
     reopened = main_window.MainWindow()
+    reopened._show_workspace()
     try:
         reopened._file_queue.select_file(0)
         result = reopened._current_results[path]
@@ -235,7 +253,7 @@ def test_archive_text_recovers_after_queue_write_failure_then_resumes(
     window, tmp_path, sample_result, monkeypatch,
 ):
     w = window
-    w._archive_mode.setChecked(True)
+    w._change_settings(None, {"archive_mode": True})
     first, second = [media(tmp_path, name) for name in ("speech.wav", "silence.wav")]
     w._file_queue.add_paths([first, second])
     calls = []
@@ -258,10 +276,11 @@ def test_archive_text_recovers_after_queue_write_failure_then_resumes(
 
     monkeypatch.setattr(queue_state, "save_queue", save_queue)
     reopened = main_window.MainWindow()
+    reopened._show_workspace()
     try:
-        assert reopened._archive_mode.isChecked()
+        assert reopened._effective_settings()["archive_mode"]
         assert reopened._file_queue.statuses == [FileStatus.TEXT_READY, FileStatus.PENDING]
-        monkeypatch.setattr(reopened, "_preflight_ok", lambda indices: True)
+        monkeypatch.setattr(reopened, "_memory_candidate", lambda indices: (indices[0], []))
         monkeypatch.setattr(reopened, "_ensure_engine", Engine)
         reopened._on_start()
         wait_for(lambda: reopened._worker is None)
@@ -277,7 +296,7 @@ def test_archive_text_recovers_after_queue_write_failure_then_resumes(
 def test_archive_retry_keeps_text_saved_while_recognition_was_pending(window, tmp_path, sample_result):
     w = window
     path = media(tmp_path, "retry.wav")
-    w._archive_mode.setChecked(True)
+    w._change_settings(None, {"archive_mode": True})
     w._file_queue.add_paths([path])
     stamp = queue_state.file_fingerprint(path)
     edited = list(sample_result.segments)
@@ -295,11 +314,15 @@ def test_archive_retry_keeps_text_saved_while_recognition_was_pending(window, tm
 
 
 def test_refresh_preserves_legacy_editor_text_outside_launcher_temp(window, tmp_path, sample_result):
+    from ui.exporters import export_all
+
     w = window
     path = media(tmp_path, "legacy.wav")
     w._file_queue.add_paths([path])
     stamp = queue_state.file_fingerprint(path)
-    w._on_file_finished(0, sample_result, stamp)
+    outputs = export_all(sample_result, w._run_output_dir, path.stem, source_path=path)
+    receipt = queue_state.record_completion(path, stamp, outputs, no_speech=False)
+    w._queue_entries[path] = queue_state.QueueEntry(path, receipt)
     canonical = queue_state.saved_result_path(path, stamp)
     legacy = queue_state._STATE_PATH.parent / "edited-results" / canonical.name
     segments = [replace(sample_result.segments[0], text="Старые сохранённые правки"), *sample_result.segments[1:]]
@@ -316,7 +339,7 @@ def test_refresh_preserves_legacy_editor_text_outside_launcher_temp(window, tmp_
 def test_assign_one_speaker_to_selected_text_without_running_models(window, tmp_path, sample_result, monkeypatch):
     w = window
     paths = [media(tmp_path, name) for name in ("first.wav", "second.wav", "third.wav", "pending.wav")]
-    w._archive_mode.setChecked(True)
+    w._change_settings(None, {"archive_mode": True})
     w._file_queue.add_paths(paths)
     text = replace(sample_result, diarization_pending=True)
     for index in range(3):
@@ -336,7 +359,7 @@ def test_assign_one_speaker_to_selected_text_without_running_models(window, tmp_
 def test_speaker_pass_failure_or_stop_keeps_finished_text(window, tmp_path, sample_result, monkeypatch, failure):
     w = window
     path = media(tmp_path, "speaker.wav")
-    w._archive_mode.setChecked(True)
+    w._change_settings(None, {"archive_mode": True})
     w._file_queue.add_paths([path])
     text = replace(sample_result, diarization_pending=True)
     w._on_file_finished(0, text, queue_state.file_fingerprint(path))
@@ -415,7 +438,7 @@ def test_stop_after_current_waits_for_receipt_and_does_not_start_next(
     started = threading.Event()
 
     class Engine:
-        def run(self, path, config, *, on_progress, should_stop):
+        def run(self, path, config, *, on_progress, should_stop, on_partial=None):
             calls.append(path)
             started.set()
             while not release.wait(0.01):
@@ -448,63 +471,31 @@ def test_stop_after_current_waits_for_receipt_and_does_not_start_next(
     assert queue_state.load_queue()[0].completion.is_current(first)
 
 
-def test_preflight_rechecks_free_memory_after_applying_suggestion(window, tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
+def test_inline_recommendation_is_explicit_scoped_and_rechecked(window, tmp_path, monkeypatch):
     from ui.hardware import MemoryInfo
 
     w = window
-    ready = media(tmp_path, "already-done.wav")
-    pending = media(tmp_path, "pending.wav")
+    ready, pending = (media(tmp_path, name) for name in ("ready.wav", "pending.wav"))
     w._file_queue.add_paths([ready, pending])
-    w._diarize_check.setChecked(False)
-    w._batch.setValue(8)
-    counts = []
-
-    def selected_duration(indices):
-        counts.append(indices)
-        return 600.0, 0
-
-    monkeypatch.setattr(w._file_queue, "duration_stats", selected_duration)
-    measurements = iter([
-        MemoryInfo(cuda_available=False, ram_total_gb=16, ram_free_gb=3.0),
-        MemoryInfo(cuda_available=False, ram_total_gb=16, ram_free_gb=0.25),
-    ])
-    monkeypatch.setattr(main_window, "get_memory_info", lambda **kwargs: next(measurements))
-    assessed = []
-
-    def assess(cfg, mem, **kwargs):
-        assessed.append((cfg["batch_size"], mem.ram_free_gb, kwargs))
-        ram = SimpleNamespace(free_gb=mem.ram_free_gb, needed_gb=4.0, usable_gb=1.0, fits=False)
-        return SimpleNamespace(
-            fits=False, ram=ram, vram=None, reasons=["Недостаточно RAM."],
-            suggestion={"batch_size": 1} if cfg["batch_size"] == 8 else None,
-        )
-
-    monkeypatch.setattr(main_window, "assess_config", assess)
-    dialogs = []
-    original_exec = QMessageBox.exec
-
-    def choose_dialog(box):
-        dialogs.append(box.text())
-        role = (QMessageBox.ButtonRole.AcceptRole if len(dialogs) == 1
-                else QMessageBox.ButtonRole.RejectRole)
-
-        def click():
-            next(button for button in box.buttons() if box.buttonRole(button) == role).click()
-
-        QTimer.singleShot(0, click)
-        return original_exec(box)
-
-    monkeypatch.setattr(QMessageBox, "exec", choose_dialog)
-    assert not main_window.MainWindow._preflight_ok(w, [1])
-    assert counts == [[1], [1]]
-    assert assessed == [
-        (8, 3.0, {"longest_seconds": 600.0, "unknown_files": 0}),
-        (1, 0.25, {"longest_seconds": 600.0, "unknown_files": 0}),
-    ]
-    assert len(dialogs) == 2 and "RAM" in dialogs[0] and "10.0 мин" in dialogs[0]
-    assert w._batch.value() == 1
+    w._change_settings(None, {"device": "cpu", "compute_type": "int8", "model": "large-v3",
+                              "batch_size": 1, "diarize": False})
+    w._open_intake(pending)
+    w._intake.set_durations({ready: 700.0, pending: 600.0})
+    # Enough for a smaller model, but not the selected large-v3.
+    free = MemoryInfo(False, ram_total_gb=16, ram_free_gb=4.8)
+    w._intake._memory_ready(free, False)
+    assert w._intake._suggest.isVisible()
+    assert w._effective_settings(pending)["model"] == "large-v3"
+    w._intake._suggest.click()
+    assert w._effective_settings(pending)["model"] != "large-v3"
+    assert w._effective_settings(ready)["model"] == "large-v3"
+    # Admission takes a fresh reading; a fit at setup time is not a reservation.
+    monkeypatch.setattr(w, "_memory_candidate", main_window.MainWindow._memory_candidate.__get__(w))
+    monkeypatch.setattr(main_window, "get_memory_info",
+                        lambda **opts: MemoryInfo(False, ram_total_gb=16, ram_free_gb=1.0))
+    monkeypatch.setattr(w._file_queue, "duration_stats", lambda indices: (600.0, 0))
+    assert w._admit_next([1]) is None
+    assert w._file_queue.statuses == [FileStatus.PENDING, FileStatus.DEFERRED]
 
 
 def wait_for(predicate):
@@ -523,7 +514,7 @@ def test_append_during_real_worker_pass(window, tmp_path, sample_result, monkeyp
     release = threading.Event()
 
     class Engine:
-        def run(self, path, config, *, on_progress, should_stop):
+        def run(self, path, config, *, on_progress, should_stop, on_partial=None):
             calls.append(path)
             on_progress(Step.TRANSCRIBE, 0.5, "")
             while not release.wait(0.01):
@@ -577,7 +568,7 @@ def gated_engine(window, sample_result, monkeypatch):
             self.events.append(("preflight", [files[indices[0]]]))
             return indices[0], []
 
-        def run(self, path, config, *, on_progress, should_stop):
+        def run(self, path, config, *, on_progress, should_stop, on_partial=None):
             self.calls.append(path)
             self.events.append(("start", path))
             on_progress(Step.TRANSCRIBE, 0.25, "")
@@ -706,9 +697,7 @@ def test_retry_errors_leaves_an_existing_pending_file_in_queue(window, gated_eng
 def configure_memory_admission(window, monkeypatch, durations, free_ram):
     from ui.hardware import MemoryInfo
 
-    window._model.setCurrentIndex(window._model.findData("tiny"))
-    window._batch.setValue(1)
-    window._archive_mode.setChecked(True)
+    window._change_settings(None, {"model": "tiny", "batch_size": 1, "archive_mode": True})
     monkeypatch.setattr(window, "_memory_candidate", main_window.MainWindow._memory_candidate.__get__(window))
     monkeypatch.setattr(window._file_queue, "duration_stats", lambda indices: (max(durations[i] for i in indices), 0))
     monkeypatch.setattr(main_window, "get_memory_info", lambda **kwargs: MemoryInfo(
@@ -736,6 +725,7 @@ def test_memory_budget_defers_long_file_and_processes_later_short_files(window, 
     issue = queue_state.load_queue()[0].issue
     assert issue.deferred and "Оперативная память" in issue.reason
     reopened = main_window.MainWindow()
+    reopened._show_workspace()
     try:
         assert reopened._file_queue.statuses == w._file_queue.statuses
         assert "Оперативная память" in reopened._file_queue._list.item(0).toolTip()
@@ -774,11 +764,15 @@ def test_worker_oom_defers_one_file_or_pauses_then_resumes_that_file(
     assert queue_state.load_queue()[0].issue.deferred
     if ram_after_failure == 1.0:
         assert calls == [first]
-        assert w._file_queue.statuses == [FileStatus.DEFERRED, FileStatus.PENDING]
-        assert w._queue_paused and w._start_btn.text() == "Продолжить"
+        assert w._file_queue.statuses == [FileStatus.DEFERRED] * 2
+        assert all(entry.issue.deferred for entry in queue_state.load_queue())
+        assert w._queue_paused and w._memory_resume_timer.isActive()
         free[0] = 4.5
-        w._on_start()
-        wait_for(lambda: w._worker is None)
+        for expected in (first, second):
+            for _ in range(main_window._MEMORY_RESUME_SAMPLES):
+                w._check_memory_resume()
+            wait_for(lambda: w._worker is None)
+            assert calls[-1] == expected
         assert calls == [first, first, second]
         assert w._file_queue.statuses == [FileStatus.TEXT_READY] * 2
     else:
@@ -816,7 +810,6 @@ def test_cancelled_preflight_keeps_persisted_retry_reason(window, tmp_path, monk
     saved = queue_state.load_queue()[0]
     w._file_queue.set_checked_paths([path])
     monkeypatch.setattr(w, "_memory_candidate", lambda indices: (None, []))
-    monkeypatch.setattr(w, "_preflight_ok", lambda indices: False)
 
     w._retry_selected_btn.click()
 
@@ -842,7 +835,10 @@ def test_speaker_oom_checks_memory_before_next_speaker_file(window, tmp_path, sa
             raise MemoryError("test allocation failure")
 
     def reject_next(indices, *, diarize_only):
-        assert diarize_only and indices == [1]
+        assert diarize_only
+        if indices == [0, 1]:
+            return 0, []
+        assert indices == [1]
         return None, [(1, "Мало ОЗУ")]
 
     monkeypatch.setattr(w, "_ensure_engine", Engine)
@@ -855,6 +851,38 @@ def test_speaker_oom_checks_memory_before_next_speaker_file(window, tmp_path, sa
     assert calls == [first]
     assert w._file_queue.statuses == [FileStatus.DONE, FileStatus.DONE]
     assert queue_state.load_queue() == receipts
+
+
+def test_speaker_admission_skips_missing_gpu_without_replacing_saved_text(
+    window, tmp_path, sample_result, monkeypatch,
+):
+    w = window
+    gpu, cpu = [media(tmp_path, name) for name in ("gpu.wav", "cpu.wav")]
+    w._file_queue.add_paths([gpu, cpu])
+    for i, path in enumerate([gpu, cpu]):
+        w._on_file_finished(i, sample_result, queue_state.file_fingerprint(path))
+    before = queue_state.load_queue()[0]
+    original = before.completion.json_path.read_bytes()
+    configure_memory_admission(w, monkeypatch, [5, 5], [8.0])
+    w._change_settings(gpu, {"device": "cuda", "compute_type": "float16", "background_cpu": False})
+    w._file_queue.select_file(0)
+    w._file_queue._list.item(1).setSelected(True)
+    calls = []
+
+    class Engine:
+        def diarize_result(self, path, result, *args, **kwargs):
+            calls.append(path)
+            return result
+
+    monkeypatch.setattr(w, "_ensure_engine", Engine)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    w._on_rediarize()
+    wait_for(lambda: w._worker is None)
+
+    assert calls == [cpu]
+    assert queue_state.load_queue()[0] == before
+    assert before.completion.json_path.read_bytes() == original
+    assert w._file_queue.statuses[0] == FileStatus.DONE
 
 
 def test_running_memory_check_cancels_only_after_repeated_pressure(window, gated_engine, tmp_path, monkeypatch):
@@ -878,26 +906,25 @@ def test_running_memory_check_cancels_only_after_repeated_pressure(window, gated
     assert w._file_queue.statuses == [FileStatus.DEFERRED, FileStatus.DONE]
     assert queue_state.load_queue()[0].issue.deferred
 
-@pytest.mark.parametrize("wait_for_memory", [True, False])
-def test_initial_memory_dialog_can_wait_without_ignoring_cancel(
-    window, tmp_path, sample_result, monkeypatch, wait_for_memory,
+@pytest.mark.parametrize("stop_waiting", [False, True])
+def test_initial_memory_shortage_waits_inline_and_respects_manual_stop(
+    window, tmp_path, sample_result, monkeypatch, stop_waiting,
 ):
-    import torch
-
     from ui.hardware import MemoryInfo
+    monkeypatch.setattr("transcribe.cuda_device_available", lambda: True)
 
     w = window
     path = media(tmp_path, "only.wav")
     w._file_queue.add_paths([path])
     configure_memory_admission(w, monkeypatch, [7.0], [1.0])
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    w._device.setCurrentText("cuda")
-    w._memory_timer.setInterval(60_000)
-    monkeypatch.setattr(w, "_preflight_ok", main_window.MainWindow._preflight_ok.__get__(w))
-    readings = iter([1.0, 1.0, 6.0, 6.0, 6.0, 1.0, 6.0, 6.0, 6.0, 6.0])
-    monkeypatch.setattr(main_window, "get_memory_info", lambda **kwargs: MemoryInfo(
-        True, ram_total_gb=16, ram_free_gb=8.0, vram_total_gb=8, vram_free_gb=next(readings),
-    ))
+    w._change_settings(None, {"device": "cuda", "compute_type": "float16"})
+    free = [1.0]
+
+    def snapshot(**_):
+        return MemoryInfo(True, ram_total_gb=16, ram_free_gb=8.0,
+                          vram_total_gb=8, vram_free_gb=free[0])
+
+    monkeypatch.setattr(main_window, "get_memory_info", snapshot)
     calls = []
 
     class Engine:
@@ -906,32 +933,53 @@ def test_initial_memory_dialog_can_wait_without_ignoring_cancel(
             return sample_result
 
     monkeypatch.setattr(w, "_ensure_engine", Engine)
-    original_exec = QMessageBox.exec
-
-    def choose_dialog(box):
-        caption = "Ждать освобождения памяти" if wait_for_memory else "Отмена"
-        button = next(button for button in box.buttons() if button.text() == caption)
-        QTimer.singleShot(0, button.click)
-        return original_exec(box)
-
-    monkeypatch.setattr(QMessageBox, "exec", choose_dialog)
     w._on_start()
-    assert w._worker is None
-    assert w._memory_resume_timer.isActive() == wait_for_memory
-    if not wait_for_memory:
-        w._check_memory_resume()
-        assert calls == []
+    assert w._worker is None and w._memory_resume_timer.isActive()
+    assert w._file_queue.statuses == [FileStatus.DEFERRED]
+    if stop_waiting:
+        w._on_stop()
+        free[0] = 6.0
+        for _ in range(main_window._MEMORY_RESUME_SAMPLES + 1):
+            w._check_memory_resume()
+        assert calls == [] and not w._memory_resume_timer.isActive()
         return
-
+    free[0] = 6.0
+    samples = [6.0] * main_window._MEMORY_RESUME_SAMPLES + [1.0]
+    monkeypatch.setattr(main_window, "get_memory_info",
+                        lambda **_: MemoryInfo(True, ram_total_gb=16, ram_free_gb=8,
+                                               vram_total_gb=8, vram_free_gb=samples.pop(0)))
     for _ in range(main_window._MEMORY_RESUME_SAMPLES):
         w._check_memory_resume()
-    assert calls == []  # the separate final VRAM sample dropped below the budget
+    assert calls == [] and w._memory_resume_timer.isActive()
+    monkeypatch.setattr(main_window, "get_memory_info", snapshot)
     for _ in range(main_window._MEMORY_RESUME_SAMPLES):
         w._check_memory_resume()
     wait_for(lambda: w._worker is None)
     assert calls == [(path, "cuda", 1)]
     assert w._file_queue.statuses == [FileStatus.TEXT_READY]
     assert not w._memory_resume_timer.isActive()
+
+
+def test_try_now_bypasses_budget_once_for_selected_file(window, tmp_path, sample_result, monkeypatch):
+    w = window
+    a, b = [media(tmp_path, n) for n in ("selected.wav", "other.wav")]
+    w._file_queue.add_paths([a, b])
+    configure_memory_admission(w, monkeypatch, [5, 5], [1.0])
+    calls = []
+
+    class Engine:
+        def run(self, path, config, **kwargs):
+            calls.append((path, config.model_name, config.batch_size))
+            return sample_result
+
+    monkeypatch.setattr(w, "_ensure_engine", Engine)
+    w._start_from_intake(a, True)
+    wait_for(lambda: w._worker is None)
+    assert calls == [(a, "tiny", 1)]
+    assert w._file_queue.statuses == [FileStatus.TEXT_READY, FileStatus.PENDING]
+    w._on_start()
+    assert w._worker is None and w._force_once is None
+    assert w._file_queue.statuses == [FileStatus.TEXT_READY, FileStatus.DEFERRED]
 
 
 @pytest.mark.parametrize("stop_waiting", [False, True])
@@ -941,7 +989,8 @@ def test_auto_resume_is_bounded_and_stays_within_selected_files(
     w = window
     failing, untouched = [media(tmp_path, name) for name in ("memory.wav", "outside.wav")]
     w._file_queue.add_paths([failing, untouched])
-    configure_memory_admission(w, monkeypatch, [7.0, 7.0], [4.5])
+    free = [4.5]
+    configure_memory_admission(w, monkeypatch, [7.0, 7.0], free)
     calls = []
 
     class Engine:
@@ -957,6 +1006,11 @@ def test_auto_resume_is_bounded_and_stays_within_selected_files(
     assert [entry.issue is not None for entry in queue_state.load_queue()] == [True, False]
     if stop_waiting:
         w._progress_card._cancel_btn.click()
+    else:
+        for _ in range(main_window._MEMORY_RESUME_SAMPLES + 2):
+            w._check_memory_resume()
+        assert calls == [(failing, 1)]
+        free[0] += 0.5
     for _ in range(main_window._MEMORY_RESUME_SAMPLES):
         w._check_memory_resume()
     wait_for(lambda: w._worker is None)
@@ -983,3 +1037,130 @@ def test_manual_pause_or_stop_leaves_no_automatic_wait(window, gated_engine, tmp
     w._check_memory_resume()
     assert gated_engine.calls == [a]
     assert w._file_queue.statuses[-1] == FileStatus.PENDING
+
+
+@pytest.mark.parametrize("with_transcript", [False, True])
+def test_locating_moved_file_keeps_queue_slot_mark_and_edited_result(
+    window, tmp_path, sample_result, monkeypatch, with_transcript,
+):
+    from ui.recording_metadata import load_recording, save_recording
+
+    w = window
+    before, old, after = [media(tmp_path, name) for name in ("before.wav", "old.wav", "after.wav")]
+    w._file_queue.add_paths([before, old, after])
+    w._file_queue.select_file(1)
+    if with_transcript:
+        save_recording(old, user_note="Контекст записи")
+        w._on_file_finished(1, sample_result, queue_state.file_fingerprint(old))
+        w._result_editor._table.item(0, 2).setText("Сохранённая реплика")
+        w._on_save_result()
+    moved = old.rename(tmp_path / "moved.wav")
+    reopened = main_window.MainWindow()
+    reopened._show_workspace()
+    try:
+        reopened._file_queue.select_file(1)
+        reopened._file_queue.set_checked_paths([old])
+        if with_transcript:
+            assert reopened._result_editor._table.item(0, 2).text() == "Сохранённая реплика"
+            reopened._result_editor._table.item(0, 2).setText("Последняя правка")
+        monkeypatch.setattr(main_window.QFileDialog, "getOpenFileName", lambda *args: (str(moved), ""))
+        reopened._locate_recording()
+        assert reopened._file_queue.files == [before, moved, after]
+        assert reopened._file_queue.checked_paths() == [moved]
+        assert reopened._open_path == moved
+        entry = queue_state.load_queue()[1]
+        assert entry.path == moved
+        if with_transcript:
+            assert entry.completion.is_current(moved)
+            assert load_recording(moved).user_note == "Контекст записи"
+            saved = json.loads(entry.completion.json_path.read_text(encoding="utf-8"))
+            assert saved["source_path"] == str(moved)
+            assert saved["segments"][0]["text"] == "Последняя правка"
+        else:
+            assert entry.completion is None and entry.issue is None
+    finally:
+        reopened._dirty_paths.clear()
+        logging.getLogger().removeHandler(reopened._log_panel.log_handler)
+        reopened.close()
+        reopened.deleteLater()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_locked_docx_keeps_saved_transcript_through_export_and_restart(window, tmp_path, sample_result,
+                                                                        monkeypatch, legacy):
+    from ui.exporters import export_all
+
+    w = window
+    other, path = [media(tmp_path, name) for name in ("open.wav", "interview.wav")]
+    w._file_queue.add_paths([other, path])
+    w._file_queue.select_file(0)
+    stamp = queue_state.file_fingerprint(path)
+    def locked(*args, **kwargs):
+        raise PermissionError("Тест: документ открыт в Word")
+    monkeypatch.setitem(main_window._EXPORT_FUNCS, "docx", locked)
+    if legacy:
+        outputs = export_all(sample_result, w._run_output_dir, path.stem, source_path=path)
+        receipt = queue_state.record_completion(path, stamp, outputs, no_speech=False)
+        w._queue_entries[path] = queue_state.QueueEntry(path, receipt)
+        outputs["srt"].unlink()
+        w._refresh_completed()
+    else:
+        w._on_file_finished(1, sample_result, stamp)
+        receipt = queue_state.load_queue()[1].completion
+        assert receipt.is_current(path) and set(receipt.outputs) == {"json"}
+        assert any("interview.docx" in warning and str(receipt.json_path) in warning
+                   for warning in w._queue_warnings)
+    assert w._file_queue.statuses[1] == FileStatus.DONE
+    w._file_queue.select_file(1)
+    w._result_editor._table.item(0, 2).setText("Несохранённая правка")
+    w._save_note(path, "Контекст пользователя")
+    w._include_note.setChecked(True)
+    for check in w._format_checks.values():
+        check.setChecked(True)
+    errors = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda _, title, message: errors.append(message))
+    w._on_export_all()
+    assert errors and "interview.docx" in errors[-1]
+    latest = queue_state.load_queue()[1].completion
+    assert latest.is_current(path)
+    portable = json.loads((w._run_output_dir / "interview.json").read_text(encoding="utf-8"))
+    assert portable["segments"][0]["text"] == "Несохранённая правка"
+    assert portable["user_note"] == "Контекст пользователя"
+    saved = json.loads(latest.json_path.read_text(encoding="utf-8"))
+    assert saved["segments"][0]["text"] == sample_result.segments[0].text
+    assert "user_note" not in saved
+    reopened = main_window.MainWindow()
+    try:
+        assert reopened._file_queue.statuses[1] == FileStatus.DONE
+        reopened._file_queue.select_file(1)
+        assert reopened._result_editor._table.item(0, 2).text() == sample_result.segments[0].text
+        assert reopened._rediarize_btn.isEnabled()
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+
+
+def test_preview_exports_cannot_replace_content_named_like_a_preview(window, tmp_path, sample_result):
+    w = window
+    active, other = (media(tmp_path, name) for name in ("talk.wav", "talk.text.wav"))
+    w._file_queue.add_paths([active, other])
+    w._on_file_finished(1, sample_result, queue_state.file_fingerprint(other))
+    out = w._run_output_dir
+    originals = {p: p.read_bytes() for p in out.glob("talk.text.*")}
+    assert {p.suffix for p in originals} == {".txt", ".srt", ".docx", ".json"}
+    # Also protect an unrelated standalone file occupying the first fallback name.
+    fallback = w._output_stem(active, out, partial=True)
+    personal = out / f"{fallback}.txt"
+    personal.write_text("Мои заметки", encoding="utf-8")
+    w._file_queue.select_file(0)
+    w._active_path = active
+    w._on_partial_result(0, sample_result, queue_state.file_fingerprint(active))
+    for check in w._format_checks.values():
+        check.setChecked(True)
+    w._on_export_all()
+    assert all(p.read_bytes() == contents for p, contents in originals.items())
+    assert personal.read_text(encoding="utf-8") == "Мои заметки"
+    files = set(out.glob("talk.text.*")) - set(originals) - {personal}
+    assert {p.suffix for p in files} == {".txt", ".srt", ".docx", ".json"}
+    assert len({p.stem for p in files}) == 1
+    assert w._queue_entries[active].completion is None

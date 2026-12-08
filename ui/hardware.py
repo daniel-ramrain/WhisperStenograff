@@ -9,9 +9,17 @@ are deliberately conservative estimates — the goal is to catch the obvious
 from __future__ import annotations
 
 import ctypes
+import csv
 import logging
 import math
+import os
+import subprocess
+import sys
+import time
 from dataclasses import dataclass
+from functools import lru_cache
+from importlib.util import find_spec
+from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -56,15 +64,64 @@ class MemoryInfo:
     ram_free_gb: float | None = None
     gpu_name: str = ""
 
+
+@lru_cache(maxsize=1)
+def _cuda_torch_installed() -> bool:
+    """Distinguish a GPU-enabled wheel from a CPU-only installation, without importing it."""
+    spec = find_spec("torch")
+    if not spec or not spec.origin:
+        return False
+    libraries = Path(spec.origin).parent / "lib"
+    return (libraries / "torch_cuda.dll").is_file() or (libraries / "libtorch_cuda.so").is_file()
+
+
+@lru_cache(maxsize=2)
+def _driver_gpu_snapshot(visible: str, second: int):
+    """Read the selected NVIDIA adapter cheaply until Torch has been loaded by inference."""
+    device = visible.split(",")[0].strip()
+    if not device or device == "-1" or not _cuda_torch_installed():
+        return False, "", None, 0.0
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--id=" + device, "--query-gpu=name,memory.free,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=1.5, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        name, free, total = next(csv.reader(result.stdout.splitlines(), skipinitialspace=True))
+        mib_to_gb = 1024 ** 2 / 1e9
+        return True, name, float(free) * mib_to_gb, float(total) * mib_to_gb
+    except (OSError, ValueError, StopIteration, subprocess.SubprocessError):
+        # A driver can be present without nvidia-smi. The budget remains
+        # unknown, allowing the explicit one-shot override in the intake form.
+        try:
+            driver = (ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32"
+                      else ctypes.CDLL("libcuda.so.1"))
+            count = ctypes.c_int()
+            exists = driver.cuInit(0) == 0 and driver.cuDeviceGetCount(ctypes.byref(count)) == 0
+            return bool(exists and count.value > 0), "", None, 0.0
+        except (OSError, AttributeError):
+            return False, "", None, 0.0
+
+
+def cuda_device_available() -> bool:
+    torch = sys.modules.get("torch")
+    if getattr(torch, "cuda", None) is not None:
+        return bool(torch.cuda.is_available())
+    return _driver_gpu_snapshot(os.getenv("CUDA_VISIBLE_DEVICES", "0"), int(time.monotonic()))[0]
+
+
 def get_memory_info(*, include_gpu: bool = True) -> MemoryInfo:
     """Probe free RAM and VRAM. A failed measurement stays unknown."""
     info = MemoryInfo(cuda_available=False)
 
     if include_gpu:
         try:
-            import torch
-
-            if torch.cuda.is_available():
+            torch = sys.modules.get("torch")
+            if getattr(torch, "cuda", None) is None:
+                info.cuda_available, info.gpu_name, info.vram_free_gb, info.vram_total_gb = (
+                    _driver_gpu_snapshot(os.getenv("CUDA_VISIBLE_DEVICES", "0"), int(time.monotonic())))
+            elif torch.cuda.is_available():
                 info.cuda_available = True
                 try:
                     free_b, total_b = torch.cuda.mem_get_info()
@@ -124,6 +181,11 @@ def _runtime_gb(device: str, all_resident: bool) -> float:
     return _WARM_CPU_RUNTIME_GB if device == "cpu" and all_resident else _RUNTIME_GB
 
 
+def whisper_size_gb(model: str, compute_type: str) -> float:
+    """Approximate resident size of Whisper alone for the selected precision."""
+    return _MODEL_FP16_GB.get(model, 3.1) * _COMPUTE_FACTOR.get(compute_type, 1.0)
+
+
 def estimate_peak_gb(model_name: str, compute_type: str, batch_size: int,
                      diarize: bool, *, device: str = "cuda",
                      resident_models: frozenset[str] = frozenset()) -> float:
@@ -131,9 +193,7 @@ def estimate_peak_gb(model_name: str, compute_type: str, batch_size: int,
     required = {"whisper", "align", "diarize"} if diarize else {"whisper", "align"}
     total = _runtime_gb(device, required <= resident_models)
     if "whisper" not in resident_models:
-        base = _MODEL_FP16_GB.get(model_name, 3.1)
-        factor = _COMPUTE_FACTOR.get(compute_type, 1.0)
-        total += base * factor
+        total += whisper_size_gb(model_name, compute_type)
     if "align" not in resident_models:
         total += _ALIGN_GB
     if diarize and "diarize" not in resident_models:
@@ -153,6 +213,12 @@ class MemoryBudget:
         if self.free_gb is None:
             return None
         return max(0.0, self.free_gb - self.reserve_gb)
+
+    @property
+    def shortfall_gb(self) -> float | None:
+        if self.free_gb is None:
+            return None
+        return max(0.0, self.needed_gb + self.reserve_gb - self.free_gb)
 
     @property
     def fits(self) -> bool:
@@ -225,7 +291,7 @@ def assess_config(cfg: dict, mem: Optional[MemoryInfo] = None, *,
         "model": cfg.get("model", "large-v3"),
         "compute_type": cfg.get("compute_type", "float16"),
         "batch_size": int(cfg.get("batch_size", 4)),
-        "diarize": bool(cfg.get("diarize", True)),
+        "diarize": bool(cfg.get("diarize", True)) and cfg.get("num_speakers") != 1,
         "diarize_only": bool(cfg.get("diarize_only")),
     }
     if device == "cpu" and effective["compute_type"] == "float16":
@@ -255,7 +321,46 @@ def assess_config(cfg: dict, mem: Optional[MemoryInfo] = None, *,
     )
 
 
-# Order from best-to-keep-quality to most-aggressive savings.
+def fit_batch_size(cfg: dict, mem: MemoryInfo, *, longest_seconds: float = 0.0,
+                   unknown_files: int = 0, resident_models: frozenset[str] = frozenset()) -> int | None:
+    """Evaluate one file against one snapshot without changing user preferences."""
+    if unknown_files or not math.isfinite(longest_seconds) or longest_seconds < 0:
+        return None
+    maximum = max(1, int(cfg.get("batch_size", 4)))
+    minimum = 1 if cfg.get("auto_batch") and not cfg.get("diarize_only") else maximum
+    for batch in range(maximum, minimum - 1, -1):
+        rec = assess_config({**cfg, "batch_size": batch}, mem, longest_seconds=longest_seconds,
+                            unknown_files=unknown_files, resident_models=resident_models, suggest=False)
+        if rec.fits:
+            return batch
+    return None
+
+
+@dataclass(frozen=True)
+class RecordingPlan:
+    batch: int | None
+    settings: dict
+    estimate: Recommendation
+
+
+def plan_recording(cfg: dict, mem: MemoryInfo, *, longest_seconds: float = 0.0,
+                   unknown_files: int = 0, resident_models=frozenset()) -> RecordingPlan:
+    """Prefer a complete result, then text alone if the speaker pass can wait."""
+    options = dict(longest_seconds=longest_seconds, unknown_files=unknown_files,
+                   resident_models=resident_models)
+    modes = [cfg]
+    if (cfg.get("defer_speakers_on_memory", True) and cfg.get("diarize", True)
+            and not cfg.get("diarize_only") and cfg.get("num_speakers") != 1):
+        modes.append({**cfg, "diarize": False, "speakers_deferred": True})
+    for mode in modes:
+        batch = fit_batch_size(mode, mem, **options)
+        if batch is not None:
+            break
+    minimum = 1 if mode.get("auto_batch") and not mode.get("diarize_only") else cfg.get("batch_size", 4)
+    settings = {**mode, "batch_size": batch if batch is not None else minimum}
+    return RecordingPlan(batch, settings, assess_config(settings, mem, suggest=False, **options))
+
+
 _MODEL_DOWNGRADE = ["large-v3", "large-v3-turbo", "medium", "small", "base", "tiny"]
 
 
@@ -308,6 +413,44 @@ def _build_safer(cfg: dict, mem: MemoryInfo, longest_seconds: float,
             if ram.fits:
                 return {**fallback, **overrides}
     return None
+
+
+def format_wait_budget(rec: Recommendation, profile: dict) -> str:
+    """Explain the scheduler's actual admission budget, including its system reserve."""
+    def deficit(estimate):
+        missing = []
+        unknown = []
+        for label, budget in (("ОЗУ", estimate.ram), ("видеопамяти", estimate.vram)):
+            if budget is None:
+                continue
+            gap = budget.shortfall_gb
+            if gap is None:
+                unknown.append(label)
+            elif gap > 0:
+                value = f"{gap:.2f}".replace(".", ",") if gap >= 0.01 else "<0,01"
+                missing.append(f"{value} ГБ {label}")
+        details = []
+        if missing:
+            details.append("нужно освободить ещё " + " и ".join(missing))
+        if unknown:
+            details.append("уточняется доступный объём " + " и ".join(unknown))
+        return ", ".join(details) or "по оценке памяти достаточно"
+
+    batch = profile.get("batch_size", 1)
+    label = "Для разметки спикеров" if profile.get("diarize_only") else f"Для старта на batch {batch}"
+    text = f"{label} {deficit(rec)}."
+    alternative = profile.get("_batch_one")
+    if alternative is not None and batch != 1:
+        text += f" На batch 1 {deficit(alternative)}. Автоуменьшение выключено."
+    if profile.get("speakers_deferred"):
+        text += " Спикеры будут размечены после текста."
+    if profile.get("_retry_margin"):
+        amounts = []
+        for resource, gap in profile["_retry_margin"]:
+            value = f"{gap:.2f}".replace(".", ",") if gap >= 0.01 else "<0,01"
+            amounts.append(f"{value} ГБ {resource}")
+        text += " Для повтора после сбоя ждём освобождения ещё " + " или ".join(amounts) + "."
+    return text
 
 
 def format_memory_summary(mem: MemoryInfo) -> str:

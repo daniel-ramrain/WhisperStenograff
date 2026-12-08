@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -47,6 +48,11 @@ class QueueCompletion:
             for output_path, fingerprint in self.outputs.values()
         )
 
+    def has_current_transcript(self, path: Path) -> bool:
+        """A missing derivative export does not invalidate the transcript."""
+        json_path, json_stamp = self.outputs["json"]
+        return file_fingerprint(path) == self.source and file_fingerprint(json_path) == json_stamp
+
 
 @dataclass(frozen=True)
 class QueueIssue:
@@ -64,6 +70,8 @@ class QueueEntry:
     path: Path
     completion: QueueCompletion | None = None
     issue: QueueIssue | None = None
+    auto_speakers: bool = False
+    recognition_attempt: str | None = None
 
 
 def read_diarization_pending(payload: Mapping[str, object], *, no_speech: bool) -> bool:
@@ -80,6 +88,18 @@ def record_completion(
     *,
     no_speech: bool,
 ) -> QueueCompletion:
+    completion, _ = inspect_saved_result(source_path, source_before, outputs, no_speech=no_speech)
+    return completion
+
+
+def inspect_saved_result(
+    source_path: Path,
+    source_before: FileFingerprint | None,
+    outputs: Mapping[str, Path],
+    *,
+    no_speech: bool,
+) -> tuple[QueueCompletion, bool | None]:
+    """Verify ownership and read the recovery intent, absent in older documents."""
     if source_before is None or file_fingerprint(source_path) != source_before:
         raise OSError("Исходный файл изменился во время обработки.")
     if "json" not in outputs:
@@ -101,7 +121,8 @@ def record_completion(
             or payload.get("status") != status):
         raise ValueError("Экспортированный JSON не соответствует исходному файлу и статусу.")
     pending = read_diarization_pending(payload, no_speech=no_speech)
-    return QueueCompletion(source_before, recorded_outputs, no_speech, pending)
+    intent = payload.get("auto_speakers")
+    return QueueCompletion(source_before, recorded_outputs, no_speech, pending), intent if isinstance(intent, bool) else None
 
 
 def _entry_to_json(entry: QueueEntry) -> dict:
@@ -114,6 +135,10 @@ def _entry_to_json(entry: QueueEntry) -> dict:
             "no_speech": entry.completion.no_speech,
             "diarization_pending": entry.completion.diarization_pending,
         }
+        if entry.auto_speakers and not entry.completion.no_speech:
+            data["auto_speakers"] = True
+        if entry.recognition_attempt:
+            data["recognition_attempt"] = entry.recognition_attempt
     if entry.issue is not None:
         data["issue"] = {
             "source": entry.issue.source,
@@ -143,12 +168,16 @@ def atomic_write_json(path: Path, data: dict, *, indent: int | None = None) -> N
                 logger.debug("Не удалось убрать временный файл JSON", exc_info=True)
 
 
+def result_state_dir() -> Path:
+    root = _PROJECT_DIR if _STATE_PATH == _DEFAULT_STATE_PATH else _STATE_PATH.parent
+    return root / "result-state"
+
+
 def saved_result_path(source: Path, fingerprint: FileFingerprint) -> Path:
     """Canonical editor result, specific to this version of the recording."""
     identity = f"{source.resolve()}|{fingerprint[0]}|{fingerprint[1]}"
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-    root = _PROJECT_DIR if _STATE_PATH == _DEFAULT_STATE_PATH else _STATE_PATH.parent
-    return root / "result-state" / f"{digest}.json"
+    return result_state_dir() / f"{digest}.json"
 
 
 def existing_saved_result_path(source: Path, fingerprint: FileFingerprint) -> Path:
@@ -223,9 +252,13 @@ def load_queue() -> list[QueueEntry]:
         if isinstance(raw, str) and raw:
             entries.append(QueueEntry(Path(raw)))
         elif isinstance(raw, dict) and isinstance(raw.get("path"), str) and raw["path"]:
+            completion = _read_completion(raw.get("completion"))
+            attempt = raw.get("recognition_attempt")
             entries.append(QueueEntry(
                 Path(raw["path"]),
-                _read_completion(raw.get("completion")),
+                completion,
                 _read_issue(raw.get("issue")),
+                raw.get("auto_speakers") is True and completion is not None and not completion.no_speech,
+                attempt if completion and isinstance(attempt, str) and re.fullmatch(r"[a-f0-9]{32}", attempt) else None,
             ))
     return entries

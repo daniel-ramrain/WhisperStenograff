@@ -1,5 +1,7 @@
 """Dark theme QSS styles for the application."""
 
+from pathlib import Path
+
 DARK_THEME = """
 QMainWindow, QWidget {
     background-color: #1e1e2e;
@@ -281,6 +283,12 @@ QCheckBox::indicator {
 QCheckBox::indicator:checked {
     background-color: #89b4fa;
     border-color: #89b4fa;
+    image: url("__ASSETS__/checked.svg");
+}
+QCheckBox::indicator:indeterminate {
+    background-color: #89b4fa;
+    border-color: #89b4fa;
+    image: url("__ASSETS__/partial.svg");
 }
 
 QSplitter::handle {
@@ -314,4 +322,4 @@ QScrollBar::handle:vertical {
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
 }
-"""
+""".replace("__ASSETS__", (Path(__file__).resolve().parents[1] / "assets").as_posix())

@@ -117,3 +117,21 @@ def test_same_basename_in_separate_folders_has_independent_view(editor, sample_r
     editor.load_result(drafts[0], source_path=a, dirty=True)
     assert table.item(0, 2).text() == "First draft"
     assert "Есть правки" in editor._header.text()
+
+
+def test_narrow_editor_retains_every_speaker_and_can_rename_from_menu(editor, sample_result, monkeypatch):
+    names = [f"Участник рабочей встречи {i}" for i in range(8)]
+    segments = [replace(sample_result.segments[0], speaker=name) for name in names]
+    editor.resize(340, 250)
+    editor.show()
+    editor.load_result(replace(sample_result, segments=segments))
+    QApplication.processEvents()
+    assert editor._search.isVisible() and editor._all_speakers.isVisible()
+    assert sorted(action.text() for action in editor._speaker_menu.actions()) == names
+    monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("Анна", True))
+    editor._speaker_menu.actions()[-1].trigger()
+    assert editor.get_edited_result().segments[-1].speaker == "Анна"
+    editor.set_preview(True)
+    assert not editor._all_speakers.isVisible()
+    editor.set_preview(False)
+    assert editor._all_speakers.isVisible()

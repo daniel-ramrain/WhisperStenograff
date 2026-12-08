@@ -17,6 +17,7 @@ import subprocess
 import sys
 import zipfile
 from datetime import datetime
+from importlib.metadata import version
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,8 @@ _PACKAGES = [
 
 
 def _run(cmd: list[str], timeout: int = 6) -> str:
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return (proc.stdout or proc.stderr or "").strip()
 
 
@@ -52,17 +54,15 @@ def _ffmpeg_info() -> str:
 
 
 def _cuda_info() -> str:
-    import torch
-    if not torch.cuda.is_available():
+    from ui.hardware import get_memory_info
+    gpu = get_memory_info()
+    if not gpu.cuda_available:
         return "CPU only"
-    props = torch.cuda.get_device_properties(0)
-    return (f"{torch.cuda.get_device_name(0)}, "
-            f"{props.total_memory / 1e9:.1f} ГБ, runtime CUDA={torch.version.cuda}")
-
-
-def _torch_version() -> str:
-    import torch
-    return torch.__version__
+    torch = sys.modules.get("torch")
+    runtime = getattr(getattr(torch, "version", None), "cuda", None)
+    suffix = f", runtime CUDA={runtime}" if runtime else ""
+    capacity = f", {gpu.vram_total_gb:.1f} ГБ" if gpu.vram_total_gb else ""
+    return f"{gpu.gpu_name or 'NVIDIA CUDA'}{capacity}{suffix}"
 
 
 def collect_environment_text() -> str:
@@ -84,14 +84,13 @@ def collect_environment_text() -> str:
 
     add("GPU/CUDA", _cuda_info)
     add("Драйвер NVIDIA", _nvidia_driver)
-    add("torch", _torch_version)
+    add("torch", lambda: version("torch"))
 
     add("Медиа-бэкенд Qt", lambda: os.environ.get("QT_MEDIA_BACKEND",
                                                   "(по умолчанию: ffmpeg)"))
     add("ffmpeg", _ffmpeg_info)
     add("ffprobe", lambda: shutil.which("ffprobe") or "не найден в PATH")
 
-    from importlib.metadata import version
     lines.append("Пакеты:")
     for pkg in _PACKAGES:
         try:

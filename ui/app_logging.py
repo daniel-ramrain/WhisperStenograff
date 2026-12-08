@@ -7,8 +7,11 @@ and Qt log panel. Captures unhandled exceptions to a crash log.
 from __future__ import annotations
 
 import faulthandler
+import json
 import logging
 import logging.handlers
+import math
+import re
 import sys
 import traceback
 from datetime import datetime
@@ -25,8 +28,87 @@ CRASH_LOG = LOGS_DIR / "crash.log"
 _fault_fp = None
 
 
+_EVENT = re.compile(r"[a-z][a-z0-9._-]{0,80}")
+_HF_SECRET = re.compile(r"\bhf_[A-Za-z0-9_-]{6,}")
+_UI_LOG = logging.getLogger("ui.actions")
+_NUMERIC_FIELDS = set("""
+    count checked selected queue_size index ready errors batch batch_size previous_batch visible
+    requested_batch effective_batch cpu_threads enabled seconds duration_seconds elapsed_ms
+    needed_gb usable_gb free_gb reserve_gb ram_gb vram_gb success attempt percent
+    diarize archive_mode retry_smaller_batch auto_batch defer_speakers_on_memory included_note speakers resumed deferred
+""".split())
+_TEXT_FIELDS = {
+    "scope": {"queue", "file", "recording", "selected", "all", "global"},
+    "device": {"cpu", "cuda"}, "precision": {"int8", "float16", "float32", "int8_float16"},
+    "status": {"started", "finished", "done", "cancelled", "deferred", "error", "paused", "pending", "saved"},
+    "format": {"json", "txt", "docx", "srt"}, "language": {"ru", "en"},
+    "model": {"tiny", "base", "small", "medium", "large-v2", "large-v3", "large-v3-turbo"},
+}
+
+
+def log_ui_action(action: str, **fields) -> None:
+    """Write a semantic UI event locally. Free text and arbitrary payloads are excluded."""
+    if not _EVENT.fullmatch(action):
+        return
+    event = {"action": action}
+    for key, value in fields.items():
+        if key in _NUMERIC_FIELDS and type(value) in (bool, int, float) and math.isfinite(value):
+            event[key] = value
+        elif key in _TEXT_FIELDS and isinstance(value, str) and value in _TEXT_FIELDS[key]:
+            event[key] = value
+        elif key == "record_id" and isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value):
+            event[key] = value
+    _UI_LOG.info("UI %s", json.dumps(event, ensure_ascii=False, separators=(",", ":")))
+
+
+def install_action_logging(app) -> None:
+    """Observe activation, including keyboard navigation, without reading widget text."""
+    from PySide6.QtCore import QObject, QEvent, Slot
+    from PySide6.QtWidgets import QAbstractButton, QComboBox
+
+    class ActionObserver(QObject):
+        def eventFilter(self, obj, event):
+            if (event.type() == QEvent.Type.Show and isinstance(obj, (QAbstractButton, QComboBox))
+                    and not obj.property("_localActionConnected")):
+                obj.setProperty("_localActionConnected", True)
+                if isinstance(obj, QComboBox):
+                    obj.activated.connect(self.chosen)
+                else:
+                    obj.clicked.connect(self.clicked)
+            return False
+
+        def _control(self):
+            control = self.sender()
+            parent = control.parent()
+            while parent is not None:
+                if type(parent).__module__.startswith("ui."):
+                    for attr, widget in vars(parent).items():
+                        if widget is control and re.fullmatch(r"_?[A-Za-z][A-Za-z0-9_]{0,48}", attr):
+                            return f"{type(parent).__name__}.{attr.lstrip('_')}".lower()
+                parent = parent.parent()
+            # Use only the Qt type. A button label may contain a private filename.
+            return "combo" if isinstance(control, QComboBox) else "button"
+
+        @Slot(bool)
+        def clicked(self, checked):
+            log_ui_action("click." + self._control(), checked=checked)
+
+        @Slot(int)
+        def chosen(self, index):
+            log_ui_action("choice." + self._control(), index=index)
+
+    if not hasattr(app, "_local_action_observer"):
+        app._local_action_observer = ActionObserver(app)
+        app.installEventFilter(app._local_action_observer)
+
+
+class _RedactedFormatter(logging.Formatter):
+    def format(self, record):
+        return _HF_SECRET.sub("[скрыто]", super().format(record))
+
+
 def setup_logging() -> Path:
-    """Configure root logger to write to logs/app.log with daily rotation."""
+    """Configure root logger to write to logs/app.log with size-based rotation."""
     LOGS_DIR.mkdir(exist_ok=True)
 
     root = logging.getLogger()
@@ -41,7 +123,7 @@ def setup_logging() -> Path:
         encoding="utf-8", delay=True,
     )
     file_handler.setLevel(logging.INFO)
-    file_handler.setFormatter(logging.Formatter(
+    file_handler.setFormatter(_RedactedFormatter(
         "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         "%Y-%m-%d %H:%M:%S",
     ))
@@ -50,7 +132,7 @@ def setup_logging() -> Path:
 
     console = logging.StreamHandler(sys.stdout)
     console.setLevel(logging.INFO)
-    console.setFormatter(logging.Formatter(
+    console.setFormatter(_RedactedFormatter(
         "%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"
     ))
     setattr(console, "_app_log_handler", True)
@@ -116,7 +198,7 @@ def _excepthook(exc_type, exc_value, exc_tb):
         sys.__excepthook__(exc_type, exc_value, exc_tb)
         return
 
-    tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    tb_text = _HF_SECRET.sub("[скрыто]", "".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
 
     logger = logging.getLogger("crash")
     logger.error("Unhandled exception:\n%s", tb_text)

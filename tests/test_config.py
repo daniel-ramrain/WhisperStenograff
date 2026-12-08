@@ -15,7 +15,7 @@ class TestTranscribeConfig:
         assert cfg.diarize is True
 
     def test_cuda_fallback(self, monkeypatch):
-        monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+        monkeypatch.setattr("transcribe.cuda_device_available", lambda: False)
         cfg = TranscribeConfig(device="cuda")
         assert cfg.device == "cpu"
         assert cfg.compute_type == "float32"

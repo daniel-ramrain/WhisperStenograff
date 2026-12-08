@@ -8,13 +8,12 @@ import gc
 import pytest
 from pathlib import Path
 
-import torch
-
 from transcribe import TranscribeEngine, TranscribeConfig, Step
 
 TEST_MEDIA = Path(r"c:\Users\Danusha\Videos\Desktop\test.mp4")
 
 def _gpu_free_mb() -> float:
+    import torch
     if not torch.cuda.is_available():
         return 0
     torch.cuda.empty_cache()
@@ -26,6 +25,7 @@ def _gpu_free_mb() -> float:
 @pytest.fixture(autouse=True)
 def _clear_gpu():
     """Free GPU memory before and after each test."""
+    import torch
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()

@@ -15,6 +15,7 @@ Output:
     WhisperStenograff.exe (~5-8 MB) in the project root
 """
 
+import os
 import subprocess
 import sys
 import shutil
@@ -44,7 +45,11 @@ def main():
         print(f"WARNING: icon not found at {ICON}, building without it.")
     cmd.append(str(ROOT / "launcher.py"))
 
-    result = subprocess.run(cmd, cwd=str(ROOT))
+    scratch = ROOT / "tmp" / "build"
+    scratch.mkdir(parents=True, exist_ok=True)
+    build_env = dict(os.environ, TMP=str(scratch), TEMP=str(scratch), TMPDIR=str(scratch),
+                     PYINSTALLER_CONFIG_DIR=str(scratch / "pyinstaller"))
+    result = subprocess.run(cmd, cwd=str(ROOT), env=build_env)
     if result.returncode != 0:
         print("Build failed!")
         sys.exit(1)

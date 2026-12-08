@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-import errno
+from copy import copy
 import logging
 import threading
 import traceback
@@ -14,33 +14,13 @@ from PySide6.QtCore import QThread, Signal
 
 from transcribe import (
     Step, TranscribeConfig, TranscribeEngine, TranscribeResult,
-    TranscriptionCancelled, describe_error, is_memory_error,
+    TranscriptionCancelled, WhisperBatchMemoryError, describe_error, is_allocation_failure, is_memory_error,
 )
 
 from ui.exporters import load_json_result
 from ui.queue_state import QueueCompletion, existing_saved_result_path, file_fingerprint
 
 logger = logging.getLogger(__name__)
-
-_ALLOCATION_FAILURES = (
-    "out of memory", "not enough memory", "insufficient memory", "bad_alloc",
-    "bad allocation", "cannot allocate memory", "can't allocate memory",
-    "failed to allocate memory", "error allocating memory", "alloc failed",
-    "alloc_failed", "err_memory_allocation", "memoryallocation",
-    "paging file is too small",
-)
-
-
-def _is_allocation_failure(exc: BaseException) -> bool:
-    if isinstance(exc, MemoryError) or type(exc).__name__ == "OutOfMemoryError":
-        return True
-    if isinstance(exc, OSError):
-        if exc.errno == errno.ENOMEM or getattr(exc, "winerror", None) in (8, 14, 1455):
-            return True
-    # The legacy is_memory_error also matches any cuDNN/cuBLAS mention and
-    # unrelated PyTorch assertions. Require an allocation-specific marker here.
-    return any(marker in str(exc).casefold() for marker in _ALLOCATION_FAILURES)
-
 
 @dataclass(frozen=True)
 class SpeakerJob:
@@ -54,6 +34,8 @@ class TranscribeWorker(QThread):
     log_message = Signal(str)
     file_started = Signal(int, str)
     file_finished = Signal(int, TranscribeResult, object)
+    partial_result = Signal(int, TranscribeResult, object)
+    batch_changed = Signal(int, int, int)
     file_error = Signal(int, str)
     file_memory_error = Signal(int, str, object)
     queue_finished = Signal()
@@ -73,6 +55,7 @@ class TranscribeWorker(QThread):
         self._speaker_job: SpeakerJob | None = None
         self._defer_speakers = False
         self._retry_smaller_batch = False
+        self._preview_results = False
         self._asr_batch_active = False
         self._stop_lock = threading.Lock()
         self._memory_stop_reason: str | None = None
@@ -81,14 +64,15 @@ class TranscribeWorker(QThread):
               indices: list[int] | None = None,
               engine: TranscribeEngine | None = None, *, wait_for_save: bool = False,
               speaker_job: SpeakerJob | None = None, defer_speakers: bool = False,
-              retry_smaller_batch: bool = False):
+              retry_smaller_batch: bool = False, preview_results: bool = False):
         """Configure a run.
 
         `indices` — subset of file positions to process (e.g. only the ones that
         failed last time). Defaults to every file.
         `engine` — a shared, persistent engine to reuse across runs. When given,
         the worker will NOT unload it (the owner manages its lifecycle).
-        `retry_smaller_batch` — allow one reduced-batch retry during Whisper inference.
+        `retry_smaller_batch` — allow this file's batch to decrease on a Whisper allocation failure.
+        `preview_results` — publish text/timestamps before full speaker annotation.
         """
         self._files = list(files)
         self._config = config
@@ -102,6 +86,7 @@ class TranscribeWorker(QThread):
         self._speaker_job = speaker_job
         self._defer_speakers = defer_speakers
         self._retry_smaller_batch = retry_smaller_batch
+        self._preview_results = preview_results
         self._memory_stop_reason = None
 
     @property
@@ -174,7 +159,7 @@ class TranscribeWorker(QThread):
                             raise OSError("Исходный файл изменился после транскрибации.")
                         result = self._run_speaker_job(engine, file_path, self._speaker_job)
                     else:
-                        result = self._run_with_oom_retry(engine, file_path)
+                        result = self._run_with_oom_retry(engine, file_path, idx, source_before)
                         if self._defer_speakers and not result.no_speech:
                             result = dataclasses.replace(result, diarization_pending=True)
                     self.file_finished.emit(idx, result, source_before)
@@ -186,7 +171,7 @@ class TranscribeWorker(QThread):
                     logger.warning("Обработка %s остановлена из-за нехватки памяти: %s",
                                    file_path.name, reason)
                     memory_failure = True
-                    self.file_memory_error.emit(idx, reason, source_before)
+                    memory_reason = reason
                     self.log_message.emit(f"  {reason}")
                 except Exception as exc:
                     tb = traceback.format_exc()
@@ -194,10 +179,16 @@ class TranscribeWorker(QThread):
                     # can be diagnosed later (the UI panel is not saved to disk).
                     logger.error("Не удалось обработать %s | %s: %r\n%s",
                                  file_path.name, type(exc).__name__, exc, tb)
-                    memory_failure = _is_allocation_failure(exc)
+                    memory_failure = is_allocation_failure(exc)
                     if memory_failure:
-                        friendly = self._memory_stop_reason or "Не хватило памяти для обработки файла."
-                        self.file_memory_error.emit(idx, friendly, source_before)
+                        detail = str(exc).casefold()
+                        if any(mark in detail for mark in ("cuda", "cublas", "cudnn", "vram", "hip out of memory")):
+                            friendly = "Не хватило видеопамяти для обработки файла."
+                        elif self._config.device == "cpu" or "defaultcpuallocator" in detail or type(exc) is MemoryError:
+                            friendly = "Не хватило оперативной памяти для обработки файла."
+                        else:
+                            friendly = "Не хватило памяти для обработки файла."
+                        memory_reason = self._memory_stop_reason or friendly
                     else:
                         # Keep ordinary engine errors on the ordinary route,
                         # even when the legacy friendly text mistakes them for OOM.
@@ -211,6 +202,9 @@ class TranscribeWorker(QThread):
                     # from a partial model load or failed native operation.
                     self._release_engine(engine)
                     engine_released = True
+                    # The UI takes its recovery baseline after releasing the
+                    # failed operation's own buffers and models.
+                    self.file_memory_error.emit(idx, memory_reason, source_before)
                 if self._wait_for_save:
                     # The UI writes the export/receipt (or records the failure)
                     # before we start the next file or finish the pass.
@@ -259,35 +253,37 @@ class TranscribeWorker(QThread):
             should_stop=lambda: self._cancel_requested,
         )
 
-    def _run_with_oom_retry(self, engine: TranscribeEngine,
-                            file_path: Path) -> TranscribeResult:
-        """Retry a proven Whisper inference allocation failure at most once."""
+    def _run_with_oom_retry(self, engine: TranscribeEngine, file_path: Path,
+                            index: int, source_before) -> TranscribeResult:
+        """Decrease only the current file's batch until it fits or reaches one."""
         config = self._config
-        self._asr_batch_active = False
         callbacks = {
             "on_progress": self._on_progress,
             "should_stop": lambda: self._cancel_requested,
         }
-        try:
-            return engine.run(file_path, config, **callbacks)
-        except Exception as exc:
-            if (not self._retry_smaller_batch or not self._asr_batch_active
-                    or config.batch_size <= 1 or self.stop_requested
-                    or self._cancel_requested or not _is_allocation_failure(exc)):
-                raise
+        if self._preview_results:
+            callbacks["on_partial"] = lambda result: self.partial_result.emit(index, result, source_before)
+        while True:
+            self._asr_batch_active = False
+            if self._cancel_requested:
+                raise TranscriptionCancelled()
+            try:
+                return engine.run(file_path, config, **callbacks)
+            except Exception as exc:
+                inference = isinstance(exc, WhisperBatchMemoryError) or self._asr_batch_active
+                if (not self._retry_smaller_batch or not inference or not is_allocation_failure(exc)
+                        or config.batch_size <= 1 or self._stop_requested or self._cancel_requested):
+                    raise
 
-        # Leave the exception scope before retrying so the failed attempt's
-        # traceback does not keep its audio and inference allocations alive.
-        new_batch = max(1, config.batch_size // 2)
-        self.log_message.emit(
-            f"  Не хватило памяти при «Батч»={config.batch_size}. "
-            f"Один повтор с «Батч»={new_batch}."
-        )
-        logger.warning("OOM на %s при batch=%d, один повтор с batch=%d",
-                       file_path.name, config.batch_size, new_batch)
-        if self._cancel_requested:
-            raise TranscriptionCancelled()
-        return engine.run(file_path, dataclasses.replace(config, batch_size=new_batch), **callbacks)
+            # The exception and its large audio/inference buffers are now out of scope.
+            previous = config.batch_size
+            smaller = previous - 1 if previous <= 4 else previous // 2
+            config = copy(config)
+            config.batch_size = smaller
+            TranscribeEngine._free_vram()
+            self.batch_changed.emit(index, previous, smaller)
+            logger.warning("Для %s batch уменьшен с %d до %d после ошибки выделения памяти",
+                           file_path.name, previous, smaller)
 
     def _on_progress(self, step: Step, progress: float, msg: str):
         # The initial 0 includes loading the model. Intermediate progress is
