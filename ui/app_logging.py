@@ -143,7 +143,7 @@ def setup_logging() -> Path:
 
     logger = logging.getLogger(__name__)
     logger.info("=" * 60)
-    logger.info("WhisperStenograff session started")
+    logger.info("Stenograff session started")
     logger.info(f"Python {sys.version}")
     logger.info(f"ROOT = {ROOT}")
     logger.info("=" * 60)

@@ -183,7 +183,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(self._speakers)
         self._defer_speakers = QCheckBox("Если памяти мало — разметить спикеров позже")
         self._defer_speakers.setToolTip(
-            "Сначала сохранить текст и таймкоды. Стенограф вернётся к спикерам автоматически."
+            "Сначала сохранить текст и таймкоды. Stenograff вернётся к спикерам автоматически."
         )
         layout.addWidget(self._defer_speakers)
         self._diarize.toggled.connect(self._sync_defer_speakers)

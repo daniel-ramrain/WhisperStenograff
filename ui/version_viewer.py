@@ -33,7 +33,7 @@ class RecordingVersionsDialog(QDialog):
         self._text = QPlainTextEdit()
         self._text.setReadOnly(True)
         self._text.setAccessibleName("Текст предыдущей версии")
-        self._text.setPlaceholderText("Стенограф сохранит текущую расшифровку перед повторным распознаванием.")
+        self._text.setPlaceholderText("Stenograff сохранит текущую расшифровку перед повторным распознаванием.")
         layout.addWidget(self._text, 1)
 
         footer = QHBoxLayout()

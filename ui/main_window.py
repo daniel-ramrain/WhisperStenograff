@@ -102,7 +102,7 @@ def _save_config(data: dict) -> bool:
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("WhisperStenograff")
+        self.setWindowTitle("Stenograff")
         self.setMinimumSize(1100, 700)
         self.resize(1300, 800)
 
@@ -3261,7 +3261,7 @@ class MainWindow(QMainWindow):
                 return
             reply = QMessageBox.question(
                 self, "Идёт обработка",
-                "Дождаться завершения и сохранения текущего файла, затем закрыть Стенограф?",
+                "Дождаться завершения и сохранения текущего файла, затем закрыть Stenograff?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )

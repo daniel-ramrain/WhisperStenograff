@@ -1,0 +1,17 @@
+FFmpeg and ffprobe in this distribution are separate, unmodified executables
+provided by FFmpeg-Builds. Copyright the FFmpeg developers and contributors.
+The bundled build is the Windows x64 LGPL variant. Its original license is
+included in LICENSE.txt, along with COPYING.GPLv3.txt.
+
+Upstream binary package:
+https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-09-12-43/ffmpeg-n8.1.4-6-gb017be31ff-win64-lgpl-8.1.zip
+SHA-256: 4969ec834ae09d175e339f8fa08c8a22ef789016a949c05dfaee7182d4d286e7
+
+FFmpeg source revision:
+https://github.com/FFmpeg/FFmpeg/tree/b017be31ff4553d6f20b0b50eaa4fb4405a0855b
+
+Build recipes, dependencies and patches from the upstream package:
+https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/451e14d68f79cb7aa7916ff7f50961fc306ffb1f
+
+FFmpeg project:
+https://ffmpeg.org

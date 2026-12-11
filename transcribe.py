@@ -1,5 +1,5 @@
 """
-WhisperStenograff — transcription engine with speaker diarization.
+Stenograff — transcription engine with speaker diarization.
 
 Usage (CLI):
     python transcribe.py <audio_or_video_file> [options]
@@ -51,6 +51,10 @@ def __getattr__(name):
 
 def DiarizationPipeline(*, token, device):
     from whisperx.diarize import DiarizationPipeline as Pipeline
+    from setup_speakers import prepared_model
+    local = prepared_model(paths.ROOT, report_damage=True)
+    if local is not None:
+        return Pipeline(model_name=str(local), token=token, device=device)
     return Pipeline(token=token, device=device)
 
 
@@ -814,6 +818,8 @@ class TranscribeEngine:
         if self._whisper is None or self._whisper_key != key:
             self._release_whisper()
             options = {"threads": limit} if limit is not None else {}
+            if paths.has_full_model_pack() and config.model_name in {"tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"}:
+                options["local_files_only"] = True
             self._whisper = whisperx.load_model(
                 config.model_name,
                 device=config.device,
@@ -829,8 +835,11 @@ class TranscribeEngine:
         key = self._align_cache_key(config)
         if self._align_cache is None or self._align_key != key:
             self._release_align()
+            options = {}
+            if config.language == "ru" and paths.has_full_model_pack():
+                options.update(model_cache_only=True, model_dir=str(paths.MODELS_CACHE / "huggingface"))
             self._align_cache = whisperx.load_align_model(
-                language_code=config.language, device=config.device,
+                language_code=config.language, device=config.device, **options,
             )
             self._align_key = key
         return self._align_cache
@@ -1179,7 +1188,7 @@ def main():
     )
 
     print(f"\n{'=' * 50}")
-    print(f"  WhisperStenograff")
+    print(f"  Stenograff")
     print(f"{'=' * 50}")
     print(f"  File:     {input_path.name}")
     print(f"  Model:    {config.model_name}")

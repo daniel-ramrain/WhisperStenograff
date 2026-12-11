@@ -110,14 +110,14 @@ def test_usage_strip_partitions_process_without_substituting_a_model_estimate(ap
     gauge = MemoryGauge("Видеопамять", video=True)
     gauge.set_values(8.59, 1.72, 2.80)
     assert "6,87 из 8,59" in gauge.reading.text()
-    assert "Стенограф 2,80 ГБ" in gauge.legend.text()
+    assert "Stenograff 2,80 ГБ" in gauge.legend.text()
     assert "Остальное 4,07 ГБ" in gauge.legend.text()
     assert sum(width for width, _ in gauge.bar.parts) == pytest.approx(6.87 / 8.59)
     gauge.set_values(8.59, 1.72, None)
-    assert "Стенограф — нет данных" in gauge.legend.text()
+    assert "Stenograff — нет данных" in gauge.legend.text()
     assert len(gauge.bar.parts) == 1
     gauge.set_values(8.59, 1.72, 0)
-    assert "Стенограф 0,00 ГБ" in gauge.legend.text()
+    assert "Stenograff 0,00 ГБ" in gauge.legend.text()
     gauge.set_values(8.59, None, None)
     assert gauge.bar.isHidden() and gauge.reading.text() == "Нет данных"
     gauge.deleteLater()
@@ -164,7 +164,7 @@ def test_cpu_budget_stays_ram_only_while_card_shows_cached_gpu(app, monkeypatch)
                           _active_index=0, _active_path=path, _file_estimates={path:(estimate,None,values)},
                           _file_queue=SimpleNamespace(duration_stats=lambda indices:(25,0)))
     MainWindow._display_memory(win, cfg, ram)
-    assert not card._vram.isHidden() and "Стенограф 0,32 ГБ" in card._vram.legend.text()
+    assert not card._vram.isHidden() and "Stenograff 0,32 ГБ" in card._vram.legend.text()
     assert estimate.vram is None and "ОЗУ" in card._entry_estimate.text()
     assert ram.vram_total_gb == 0
     cfg.batch_size = 1
@@ -207,7 +207,7 @@ def test_visible_workspace_reads_usage_before_start_and_after_completion(app, mo
     app.processEvents()
     assert calls == [False] and card._idle_memory_timer.isActive()
     assert not card._memory_details.isHidden() and not card._vram.isHidden()
-    assert "11,00 из 16,00" in card._ram.reading.text() and "Стенограф 0,75" in card._vram.legend.text()
+    assert "11,00 из 16,00" in card._ram.reading.text() and "Stenograff 0,75" in card._vram.legend.text()
     assert card._entry_estimate.isHidden()
     card.start_run()
     card._idle_memory_timer.timeout.emit()

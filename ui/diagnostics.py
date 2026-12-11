@@ -112,6 +112,8 @@ def _masked_config() -> str | None:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     except Exception:
         return None
+    if not isinstance(data, dict):
+        return None
     if data.get("hf_token"):
         data["hf_token"] = "***masked***"
     return json.dumps(data, ensure_ascii=False, indent=2)
@@ -122,13 +124,14 @@ def build_diagnostics_zip(dest: Path) -> Path:
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
-        for name in ("app.log", "crash.log", "install.log"):
-            p = LOGS_DIR / name
+        logs = [(LOGS_DIR / name, f"logs/{name}") for name in ("app.log", "crash.log", "install.log")]
+        logs.append((ROOT / ".whisperstenograff-setup" / "install.log", "logs/setup-wizard.log"))
+        for p, archive_name in logs:
             if p.exists():
                 try:
-                    z.write(p, f"logs/{name}")
+                    z.write(p, archive_name)
                 except OSError as exc:
-                    logger.debug("Не удалось добавить %s: %s", name, exc)
+                    logger.debug("Не удалось добавить %s: %s", p.name, exc)
         masked = _masked_config()
         if masked is not None:
             z.writestr("config.json", masked)

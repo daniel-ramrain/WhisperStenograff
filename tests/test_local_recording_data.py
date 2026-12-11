@@ -126,7 +126,7 @@ def test_paths_override_external_model_cache_and_temp(tmp_path, monkeypatch):
         keys = ("HF_HOME", "HF_HUB_CACHE", "HF_ASSETS_CACHE", "HF_XET_CACHE", "HF_MODULES_CACHE",
                 "HF_TOKEN_PATH", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE", "TORCH_HOME",
                 "TORCHINDUCTOR_CACHE_DIR", "MPLCONFIGDIR", "NUMBA_CACHE_DIR", "CUDA_CACHE_PATH",
-                "XDG_CACHE_HOME", "TMP", "TEMP", "TMPDIR")
+                "XDG_CACHE_HOME", "NLTK_DATA", "TMP", "TEMP", "TMPDIR")
         for key in keys:
             m.setenv(key, str(tmp_path.parent / "outside"))
         paths.setup_cache_dirs()

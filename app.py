@@ -1,4 +1,4 @@
-"""WhisperStenograff — entry point."""
+"""Stenograff — entry point."""
 
 import sys
 import os
@@ -44,7 +44,7 @@ def _set_windows_app_id():
     try:
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            "WhisperStenograff.App"
+            "Stenograff.App"
         )
     except Exception:
         pass
@@ -103,7 +103,7 @@ def _make_splash() -> QSplashScreen:
         pix.fill(QColor("#181825"))
     splash = QSplashScreen(pix)
     splash.showMessage(
-        "Открываем Стенограф…",
+        "Открываем Stenograff…",
         Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter,
         QColor("#cdd6f4"),
     )
@@ -118,8 +118,8 @@ def main():
     app = QApplication(sys.argv)
     install_action_logging(app)
     install_qt_message_handler()
-    app.setApplicationName("WhisperStenograff")
-    app.setApplicationVersion("1.6.0")
+    app.setApplicationName("Stenograff")
+    app.setApplicationVersion("1.7.0")
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_THEME)
     if APP_ICON.exists():
@@ -129,7 +129,7 @@ def main():
         from PySide6.QtWidgets import QMessageBox
         logger.warning("Обнаружен уже запущенный экземпляр — выход")
         QMessageBox.information(
-            None, "WhisperStenograff уже запущен",
+            None, "Stenograff уже запущен",
             "Программа уже работает (или ещё загружается).\n\n"
             "Проверьте панель задач — запуск может занять до минуты. "
             "Не запускайте несколько копий: каждая занимает несколько ГБ "

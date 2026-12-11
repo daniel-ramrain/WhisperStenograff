@@ -1,0 +1,2 @@
+# Pinned NLTK tables include empty files and have byte-for-byte build checks.
+/assets/nltk_data/** -text whitespace=-blank-at-eol

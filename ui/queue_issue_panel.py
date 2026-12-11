@@ -193,8 +193,8 @@ class QueueIssuePanel(QWidget):
                 available = _gb(secondary.usable_gb) if secondary.usable_gb is not None else "неизвестно"
                 self._other_budget.setText(f"{resource} · доступно {available} с резервом · нужно ≈ {_gb(secondary.needed_gb)}")
                 self._other_budget.show()
-        action = ("Стенограф автоматически проверит память перед повтором." if waiting else
-                  "Продолжите очередь, чтобы Стенограф снова проверил память.")
+        action = ("Stenograff автоматически проверит память перед повтором." if waiting else
+                  "Продолжите очередь, чтобы Stenograff снова проверил память.")
         adapt = "включено" if auto_batch else "выключено"
         self._policy.setText(f"{action}\nУменьшение batch для этой записи {adapt}.")
         self._hint.setText("«Попробовать сейчас» один раз пропустит проверку для этой записи. Если памяти не хватит, запись можно повторить.")

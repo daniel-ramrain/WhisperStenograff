@@ -11,12 +11,21 @@ Covered caches:
 """
 
 import os
+import json
 import tempfile
 import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 MODELS_CACHE = ROOT / "models-cache"
+
+
+def has_full_model_pack():
+    receipt = ROOT / ".whisperstenograff-setup" / "installed.json"
+    try:
+        return json.loads(receipt.read_text(encoding="utf-8")).get("edition") == "full"
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def setup_cache_dirs() -> Path:
@@ -29,6 +38,7 @@ def setup_cache_dirs() -> Path:
     # Apply the same layout on direct Python startup and after the launcher.
     # TRANSFORMERS_CACHE preserves the existing launcher's alignment-model cache.
     local_env = {
+        "NLTK_DATA": str(ROOT / "assets" / "nltk_data"),
         "HF_HOME": str(hf),
         "HF_HUB_CACHE": str(hf / "hub"),
         "HUGGINGFACE_HUB_CACHE": str(hf / "hub"),

@@ -1,4 +1,4 @@
-"""First-run Setup Wizard for WhisperStenograff."""
+"""First-run Setup Wizard for Stenograff."""
 
 from __future__ import annotations
 
@@ -203,7 +203,7 @@ class OutputPage(QWizardPage):
 class SetupWizard(QWizard):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("WhisperStenograff — Настройка")
+        self.setWindowTitle("Stenograff — Настройка")
         self.setMinimumSize(600, 500)
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
 

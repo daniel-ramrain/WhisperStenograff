@@ -82,7 +82,7 @@ class MemoryGauge(QWidget):
         app_color, free_color = "#bfa9ed", "#71788e"
         used = total_gb - free_gb if total_gb and free_gb is not None and 0 <= free_gb <= total_gb else None
         app_detail = "— нет данных" if process_gb is None else f"{_gb(process_gb)} ГБ"
-        key.append((app_color, "Стенограф " + app_detail))
+        key.append((app_color, "Stenograff " + app_detail))
         if used is not None:
             self.reading.setText(f"Занято {_gb(used)} из {_gb(total_gb)} ГБ")
             # The process and adapter are sampled independently. If the samples

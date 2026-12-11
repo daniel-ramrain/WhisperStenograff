@@ -1,0 +1,254 @@
+[
+  {
+    "stage": 1,
+    "title": "Нажмите Sign Up",
+    "instruction": "Откройте Hugging Face и нажмите Sign Up справа вверху. Если аккаунт уже есть, войдите и откройте Community‑1.",
+    "image": "hugging-face-home.png",
+    "mark": [
+      90.75,
+      0.55,
+      6.25,
+      3.9
+    ],
+    "link": [
+      "Открыть регистрацию ↗",
+      "https://huggingface.co/join"
+    ]
+  },
+  {
+    "stage": 1,
+    "title": "Введите почту и пароль",
+    "instruction": "Заполните Email Address и Password, затем нажмите Next.",
+    "image": "hugging-face-sign-up.png",
+    "mark": [
+      7,
+      78.9,
+      86,
+      8.6
+    ]
+  },
+  {
+    "stage": 1,
+    "title": "Нажмите Create Account",
+    "instruction": "Введите Username и Full name. Если согласны с условиями, поставьте галочку и нажмите Create Account.",
+    "image": "hugging-face-profile.png",
+    "mark": [
+      29,
+      92.4,
+      40.5,
+      4.8
+    ]
+  },
+  {
+    "stage": 1,
+    "title": "Пройдите проверку, если она появится",
+    "instruction": "Если Hugging Face попросит подтвердить, что вы человек, нажмите Begin и пройдите проверку.",
+    "image": "hugging-face-human-check.png",
+    "mark": [
+      45.4,
+      37,
+      9.2,
+      4
+    ]
+  },
+  {
+    "stage": 1,
+    "title": "Подтвердите почту",
+    "instruction": "Перейдите по ссылке из письма Hugging Face. Если письма нет, проверьте спам или нажмите Resend Verification Email.",
+    "image": "hugging-face-verify-email.png",
+    "mark": [
+      42.4,
+      51.4,
+      13,
+      3
+    ]
+  },
+  {
+    "stage": 2,
+    "title": "Откройте модель для Stenograff",
+    "instruction": "На экране Welcome to Hugging Face аккаунт уже готов. Откройте страницу модели по ссылке.",
+    "image": "hugging-face-welcome.png",
+    "link": [
+      "Открыть Community‑1 ↗",
+      "https://huggingface.co/pyannote/speaker-diarization-community-1"
+    ]
+  },
+  {
+    "stage": 2,
+    "title": "Заполните форму доступа",
+    "instruction": "В Company/university укажите Personal use для личного использования или название вашей организации или вуза. В Use case выберите Meeting note taker для встреч или Other, если ни один вариант не подходит.",
+    "image": "community-agreement-full.png",
+    "mark": [
+      4.9,
+      64.8,
+      51.2,
+      19.2
+    ]
+  },
+  {
+    "stage": 2,
+    "title": "Нажмите Agree and access repository",
+    "instruction": "Прочитайте условия над полями. Если согласны, нажмите кнопку под формой.",
+    "image": "community-agreement-full.png",
+    "mark": [
+      4.9,
+      86,
+      51.2,
+      5.2
+    ]
+  },
+  {
+    "stage": 3,
+    "title": "Убедитесь, что доступ выдан",
+    "instruction": "Сообщение You have been granted access to this model означает, что можно создавать токен в том же аккаунте.",
+    "image": "community-access-granted-full.png",
+    "mark": [
+      1.4,
+      41.4,
+      31.4,
+      4.2
+    ],
+    "color": "granted"
+  },
+  {
+    "stage": 4,
+    "title": "Нажмите аватар",
+    "instruction": "Аватар находится справа вверху на любой странице Hugging Face.",
+    "image": "community-access-granted-full.png",
+    "mark": [
+      94.6,
+      0.75,
+      2.8,
+      3.9
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Откройте Settings",
+    "instruction": "В меню профиля нажмите Settings.",
+    "image": "hf-token-profile-menu.png",
+    "mark": [
+      80.4,
+      50.64,
+      6.28,
+      2.94
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Нажмите Access Tokens",
+    "instruction": "В настройках профиля найдите Access Tokens в левой колонке.",
+    "image": "hf-token-profile-settings.png",
+    "mark": [
+      2.18,
+      56.88,
+      21.97,
+      4.11
+    ],
+    "color": "accent",
+    "link": [
+      "Открыть Access Tokens ↗",
+      "https://huggingface.co/settings/tokens"
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Нажмите Create new token",
+    "instruction": "Кнопка находится справа от заголовка User Access Tokens.",
+    "image": "hf-token-list.png",
+    "mark": [
+      83.56,
+      23.3,
+      12.08,
+      4.43
+    ],
+    "link": [
+      "Открыть форму сразу с типом Read ↗",
+      "https://huggingface.co/settings/tokens/new?tokenType=read&displayName=Stenograff"
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Выберите Read",
+    "instruction": "В строке Token type нажмите Read.",
+    "image": "hf-token-select-read.png",
+    "mark": [
+      35.2,
+      26.6,
+      4.45,
+      4.24
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Назовите токен Stenograff",
+    "instruction": "В поле Token name введите Stenograff. Это имя поможет найти токен в списке.",
+    "image": "hf-token-create.png",
+    "mark": [
+      27.1,
+      50.64,
+      69.08,
+      7.08
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Нажмите Create token",
+    "instruction": "Проверьте тип Read и имя токена. Затем нажмите Create token.",
+    "image": "hf-token-create.png",
+    "mark": [
+      27,
+      69.03,
+      9.68,
+      6.78
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Нажмите Copy",
+    "instruction": "Скопируйте значение до закрытия окна Save your Access Token. Hugging Face показывает его только один раз.",
+    "image": "hf-token-copy.png",
+    "mark": [
+      63.28,
+      29.78,
+      6.21,
+      4.76
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Закройте окно кнопкой Done",
+    "instruction": "После копирования нажмите Done и вернитесь к установщику Stenograff.",
+    "image": "hf-token-copy.png",
+    "mark": [
+      64.34,
+      45.58,
+      5.14,
+      4.84
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Вставьте токен в Stenograff",
+    "instruction": "Щёлкните поле и нажмите Ctrl+V. Можно также нажать правой кнопкой мыши → Вставить или воспользоваться кнопкой рядом с полем. Ниже показан макет установщика.",
+    "image": "stenograff-token-entry.png",
+    "mark": [
+      2.73,
+      42.94,
+      81.36,
+      11.76
+    ]
+  },
+  {
+    "stage": 4,
+    "title": "Нажмите «Проверить и сохранить»",
+    "instruction": "После проверки токена Stenograff начнёт загрузку Community‑1. Ниже показано состояние кнопки в макете.",
+    "image": "stenograff-token-entry.png",
+    "mark": [
+      74.32,
+      82.65,
+      22.95,
+      11.76
+    ]
+  }
+]

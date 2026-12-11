@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Как подключить спикеров · Stenograff</title>
+<style>
+:root{color-scheme:light dark;font:17px/1.53 "Segoe UI",sans-serif}body{max-width:780px;margin:48px auto;padding:0 24px}h1{font-size:2rem;line-height:1.15}h2{font-size:1.35rem;margin:2.1rem 0 .45rem}p{margin:.65rem 0}figure{margin:1rem 0}figure img{display:block;width:auto;max-width:100%;height:auto;border-radius:6px;border:1px solid #8a939e}figcaption{font-size:.88rem;margin:.35rem 0}a{color:#2265a8}a:focus-visible{outline:2px solid currentColor;outline-offset:3px}li{margin:.4rem 0}@media(prefers-color-scheme:dark){body{background:#1d2027;color:#edf2f7}a{color:#9fcafa}}@media print{body{margin:0}figure{break-inside:avoid}}
+</style>
+<main><h1>Как подключить разметку спикеров</h1>
+<p>Для текста, таймкодов и экспорта токен не нужен. Если хотите, чтобы Stenograff различал голоса в записи, один раз предоставьте ему доступ к модели Community-1. Для этого нужны интернет и бесплатный аккаунт Hugging Face.</p>
+<h2>1. Разрешите доступ к модели</h2>
+<p>Откройте страницу Community-1. На вкладке <b>Model card</b> сразу под названием модели расположен блок условий. До входа внизу этого блока есть кнопки <b>Log in</b> и <b>Sign Up</b>. Выберите первую, если у вас уже есть аккаунт. Если регистрируетесь впервые, выберите вторую и подтвердите почту по ссылке из письма Hugging Face.</p>
+<p><a href="https://huggingface.co/pyannote/speaker-diarization-community-1">Открыть страницу Community-1 на Hugging Face</a></p>
+<figure><img src="accept.png" alt="Community-1 до входа. Внизу блока условий расположены Log in и Sign Up."><figcaption>Страница модели до входа в аккаунт.</figcaption></figure>
+<p>После входа вернитесь к этому же блоку. Прочитайте условия pyannote, заполните <b>Company/university</b> (компания или учебное заведение) и выберите <b>Use case</b> (для чего нужна модель). Для рабочих встреч среди вариантов есть <b>Meeting note taker</b>. Если согласны, нажмите <b>Agree and access repository</b> сразу под вторым полем. Надпись <b>You have been granted access to this model</b> означает, что этот шаг уже пройден.</p>
+
+<h2>2. Откройте список токенов</h2>
+<p>В том же аккаунте откройте <b>Settings → Access Tokens</b>. Кнопка <b>+ Create new token</b> находится справа от заголовка <b>User Access Tokens</b>. Если она недоступна и сайт просит подтвердить почту, перейдите по ссылке из письма и обновите страницу. <a href="https://huggingface.co/settings/tokens">Открыть мои токены</a>.</p>
+<figure><img src="token-list.png" alt="Страница Access Tokens с кнопкой + Create new token в правом верхнем углу."></figure>
+
+<h2>3. Выберите право Read и скопируйте токен</h2>
+<p>В строке <b>Token type</b> нажмите <b>Read</b>. В поле <b>Token name</b> введите <b>Stenograff</b>, чтобы потом узнать этот токен в списке. Под полем имени нажмите <b>Create token</b>, затем скопируйте появившееся значение. Можно сразу открыть форму с выбранным типом и именем. <a href="https://huggingface.co/settings/tokens/new?tokenType=read&amp;displayName=Stenograff">Открыть форму Read для Stenograff</a>.</p>
+<figure><img src="token.png" alt="Форма создания токена. В верхней строке выбрано Read, ниже поле Token name, внизу слева кнопка Create token."></figure>
+
+<h2>4. Вставьте токен в Stenograff</h2>
+<p>Вернитесь в мастер, вставьте скопированное значение в поле токена Hugging Face с помощью <b>Ctrl+V</b> и нажмите <b>«Проверить и сохранить»</b>. Дождитесь загрузки модели голосов. Когда разметка будет готова, нажмите <b>«Открыть Stenograff»</b>. Если проверку хотите отложить, выберите <b>«Продолжить без спикеров»</b>. Если вы пропустили этот шаг, откройте в Stenograff <b>Настройки приложения → Диаризация</b>, вставьте значение в поле «Токен HuggingFace» и нажмите <b>Сохранить</b>. Токен хранится в локальном файле настроек установки. Держите его при себе.</p>
+<figure><img src="settings.png" alt="Снимок вкладки Диаризация в Stenograff с пустым полем токена и кнопкой Сохранить."><figcaption>Вкладка «Диаризация» в приложении. На снимке пустое поле.</figcaption></figure>
+<p>Для новой записи выберите <b>«Текст с разделением на спикеров»</b>. Если текст уже готов, откройте запись и нажмите <b>«Разметить спикеров»</b>. Если вы пропустили подключение в мастере, модели спикеров могут скачаться при первом распознавании голосов.</p>
+
+<h2>Если подключение не получилось</h2>
+<ul><li><b>Неверный токен или ошибка 401.</b> Скопируйте полное значение личного токена Hugging Face и вставьте снова. Имя токена и пароль от аккаунта для этого поля не подходят.</li>
+<li><b>Нет доступа или ошибка 403.</b> Откройте страницу Community-1 из первого шага. Проверьте принятие условий тем же аккаунтом, который выдал токен, и разрешение токена на чтение модели.</li>
+<li><b>Нет связи.</b> Продолжите без токена и вернитесь к настройке позже. Для первого скачивания ещё отсутствующих локальных моделей нужен интернет.</li>
+<li><b>Значение потеряно или попало посторонним.</b> В разделе Access Tokens отзовите прежний токен, создайте новый и замените его в Stenograff.</li></ul>
+<footer><h2>Источники снимков</h2>
+<p>Первый снимок показывает публичную страницу модели pyannote на Hugging Face до входа. Снимки раздела токенов обрезаны и уменьшены. Зелёная рамка и красная подпись поля имени присутствуют в оригиналах. <a href="https://huggingface.co/datasets/mrdbourke/learn-hf-images/blob/2206eefefc35ba5e8dd76a2f66fbbf17b9d4cbc2/setup/00-creating-huggingface-token.png">Список токенов — Daniel Bourke, Learn Hugging Face</a>. <a href="https://github.com/griptape-ai/griptape-nodes-engine/blob/70eb0220780fe5ca1b289251d77b1c941573cfa6/docs/guides/integrations/assets/huggingface_04_TokenRead.png">Форма Read — Griptape Nodes</a>. <a href="LICENSE-Apache-2.0.txt">Лицензия Apache 2.0 для этих двух снимков</a>.</p></footer></main></html>
