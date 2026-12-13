@@ -4,7 +4,7 @@
 
 Поставьте записи встреч, интервью или видео с экрана в очередь. Пока одни файлы обрабатываются, готовые тексты уже можно проверять по таймкодам, редактировать и выгружать.
 
-**[Скачать Stenograff для Windows x64](https://github.com/daniel-ramrain/WhisperStenograff/releases/latest/download/Stenograff-Setup.exe)** · [Релизы](https://github.com/daniel-ramrain/WhisperStenograff/releases) · [Руководство со скриншотами](guide/README.md)
+**[Скачать Stenograff для Windows x64](https://github.com/daniel-ramrain/WhisperStenograff/releases/latest/download/Stenograff-Setup.exe)** · [Демо](#демо) · [Руководство со скриншотами](guide/README.md) · [Релизы](https://github.com/daniel-ramrain/WhisperStenograff/releases)
 
 Установщик включает FFmpeg и ffprobe под LGPLv3. [Исходники FFmpeg в текущем релизе](https://github.com/daniel-ramrain/WhisperStenograff/releases/latest)
 
@@ -22,6 +22,12 @@
 - **Результаты сохраняются между запусками.** Переименуйте исходник через F2, и текст, правки и примечание сохранятся за записью. При повторном распознавании прежний текст остаётся в истории.
 - **Обработка на вашем компьютере.** Транскрибация и разметка выполняются локально на CPU или совместимой видеокарте NVIDIA. Для первой транскрибации достаточно установить программу и выбрать «Только текст».
 - **Один установщик и выбор диска.** Python и FFmpeg уже в комплекте. Мастер ставит программу и модели в выбранную папку и заранее показывает, сколько места нужно во время установки и после неё.
+
+## Демо
+
+Подготовка очереди, ожидание видеопамяти для разметки спикеров, правка текста и экспорт. [Открыть MP4 · 36 секунд](guide/stenograff-demo.mp4?raw=true)
+
+[![Демо Stenograff на тестовых записях](guide/stenograff-demo.webp)](guide/stenograff-demo.mp4?raw=true)
 
 ## Первая запись
 
