@@ -194,7 +194,7 @@ def test_recover_after_interrupted_publication(tmp_path, kit, monkeypatch):
     target = tmp_path / "output"
     original = setup.finish_install
 
-    def stop_after_first(target, control, plan, identity):
+    def stop_after_first(target, control, plan, identity, **options):
         name = plan[0]
         (control / "stage" / name).rename(target / name)
         raise OSError("interrupt")
@@ -328,6 +328,62 @@ def test_full_install_has_every_model_and_language_on_cpu_only_pc(tmp_path, kit)
     assert (dest / "models-cache/language/file").is_file() and (dest / "models-cache/english/file").is_file()
     assert setup.full_space(dest, catalog, media)[:2] == (0, 0)
     assert (dest / setup.START).exists()
+
+
+def test_install_remove_and_reinstall_preserves_user_files(tmp_path, kit, monkeypatch):
+    from setup_uninstall import remove_installation
+
+    catalog, media = kit
+    catalog["profiles"]["cuda"] = "cpu"
+    catalog["version"] = "1.7.1"
+    catalog["components"]["app"] = bundle(media, "app", {
+        "app.py": "", "ffmpeg/bin/ffmpeg.exe": "ffmpeg", "ffmpeg/bin/ffprobe.exe": "probe",
+        setup.UNINSTALL_EXE: "uninstaller",
+    })
+    integrations = []
+    target = tmp_path / "Установка Stenograff"
+    monkeypatch.setattr(setup, "register_installation", lambda root, version: integrations.append((root, version)))
+    setup.install_full(target, catalog, media)
+    control = target / setup.STATE
+    receipt = json.loads((control / "uninstall.json").read_text(encoding="utf-8"))
+    assert receipt["root"] == str(target)
+    assert {setup.UNINSTALL_EXE, "runtime/pythonw.exe", "models-cache/whisper/model.bin"} <= set(receipt["files"])
+    assert "config.json" not in receipt["files"]
+    if setup.os.name == "nt":
+        assert integrations == [(target, "1.7.1")]
+
+    retained = {
+        "runtime/Личная запись.wav": b"media inside an installed directory",
+        "output/Готовый.txt": b"export",
+        "tmp/queue.json": b"queue",
+        "result-state/history.json": b"edited text",
+        "config.json": b'{"model":"tiny","diarize":false,"window_geometry":"preserved"}',
+    }
+    for relative, data in retained.items():
+        file = target / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data)
+    remove_installation(target, remove_integration=lambda root: integrations.append((root, "removed")))
+    assert not (control / "installed.json").exists()
+    assert not (target / setup.UNINSTALL_EXE).exists()
+    assert not (target / "models-cache/whisper/model.bin").exists()
+    assert integrations[-1] == (target, "removed")
+    assert setup.full_space(target, catalog, media).needed > 0
+
+    # A same-name foreign file blocks publication and survives the retry.
+    conflict = target / "runtime/pythonw.exe"
+    conflict.write_bytes(b"my own file")
+    with pytest.raises(setup.SetupError, match="Ваш файл сохранён"):
+        setup.install_full(target, catalog, media)
+    assert conflict.read_bytes() == b"my own file"
+    assert not (control / "installed.json").exists()
+    conflict.unlink()
+
+    setup.install_full(target, catalog, media)
+    assert not (control / "uninstalled.json").exists()
+    assert (target / setup.UNINSTALL_EXE).is_file()
+    assert (target / "runtime/pythonw.exe").read_text() == "cpu"
+    assert all((target / name).read_bytes() == content for name, content in retained.items())
 
 
 def test_full_install_rejects_insufficient_space_before_first_download(tmp_path, kit, monkeypatch):

@@ -32,6 +32,8 @@ from typing import NamedTuple
 
 from setup_sizes import transfer_progress, transfer_size
 from setup_speakers import HF_MODEL_FILE, hf_access_status
+from setup_integration import UNINSTALL_EXE, register_installation
+from setup_lock import InstallationInUse, SetupError, install_lock, is_reparse
 from runtime_install import RuntimeCommandError, check_runtime_workdir
 import setup_tls
 from windows_paths import volume_supports_hardlinks, windows_long_path
@@ -47,10 +49,6 @@ CHUNK = 1024 * 1024
 NETWORK_TIMEOUT = 75
 DOWNLOAD_IDLE_LIMIT = 5 * 60
 RETRY_DELAYS = (2, 5, 10, 20, 30)
-
-
-class SetupError(Exception):
-    pass
 
 
 class FatalInstallError(SetupError):
@@ -177,31 +175,6 @@ def atomic_json(path, data):
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
-
-
-class InstallationInUse(SetupError):
-    """Another installer owns the target, including a wizard paused between workers."""
-
-
-@contextmanager
-def install_lock(path):
-    if is_reparse(path):
-        raise SetupError("Вместо файла блокировки установки обнаружена ссылка.")
-    with path.open("a+b") as file:
-        if os.name == "nt":
-            import msvcrt
-            file.seek(0)
-            try:
-                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise InstallationInUse("Эта установка уже открыта в другом окне.") from exc
-        else:
-            import fcntl
-            try:
-                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise InstallationInUse("Эта установка уже открыта в другом окне.") from exc
-        yield
 
 
 class InstallSession:
@@ -864,7 +837,8 @@ def installed_size(packages, media):
 
 
 def full_space(target, catalog, media):
-    path = windows_long_path(resolve_install_target(target))
+    requested = resolve_install_target(target)
+    path = windows_long_path(requested)
     existing = next((p for p in (path, *path.parents) if p.exists()), None)
     if existing is None or not existing.is_dir():
         raise SetupError("Диск или папка недоступны.")
@@ -873,6 +847,8 @@ def full_space(target, catalog, media):
         raise SetupError("Папка не пуста. Выберите пустую папку для установки.")
     if control.exists() and (is_reparse(control) or not valid_owner(control)):
         raise SetupError("Эта папка занята. Выберите пустую папку.")
+    if os.path.lexists(control / "uninstalling.json"):
+        raise SetupError("Сначала завершите начатое удаление Stenograff через настройки Windows.")
     if os.path.lexists(control / "discarding.json"):
         raise CancellationPending("Предыдущая очистка прервалась. Мастер завершит её при продолжении.")
     packages = full_selection(catalog)
@@ -886,6 +862,8 @@ def full_space(target, catalog, media):
         return SetupSpace(0, 0, free, installed)
     if (control / "publishing.json").is_file():
         return SetupSpace(0, 0, free, installed)  # Publication uses atomic renames on this volume.
+    if path.exists() and any(entry != control for entry in path.iterdir()) and not previously_uninstalled(control, requested):
+        raise SetupError("Папка не пуста. Выберите пустую папку для установки.")
     remaining, peak = remaining_space(control, packages, media, full_identity(packages))
     return SetupSpace(remaining, peak, free, installed)
 
@@ -926,12 +904,6 @@ def install_ffmpeg(item, media, downloads, stage, notify):
                 continue
             with archive.open(record) as source, (target / member.name).open("xb") as dest:
                 shutil.copyfileobj(source, dest, length=CHUNK)
-
-
-def is_reparse(path):
-    if not os.path.lexists(path):
-        return False
-    return path.is_symlink() or bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
 
 
 def cache_digests(packages, checkpoint):
@@ -989,22 +961,79 @@ def drop_downloads(control, packages):
         pending.unlink(missing_ok=True)
 
 
-def finish_install(target, control, plan, identity, verify=None):
+def previously_uninstalled(control, requested):
+    marker = control / "uninstalled.json"
+    if not os.path.lexists(marker):
+        return False
+    if is_reparse(marker) or not marker.is_file():
+        raise SetupError("Не удалось проверить сохранённые данные предыдущей установки.")
+    try:
+        state = json.loads(marker.read_text(encoding="utf-8"))
+        valid = state["schema"] == 1 and Path(state["root"]) == requested
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise SetupError("Не удалось проверить папку предыдущей установки.") from error
+    if not valid:
+        raise SetupError("Не удалось проверить папку предыдущей установки.")
+    return True
+
+
+def uninstall_inventory(stage, requested):
+    """Remember exact installed files, so later recordings in the same folders survive removal."""
+    files = []
+    directories = []
+    for folder, dirs, names in os.walk(stage, onerror=_raise_walk_error):
+        relative = Path(folder).relative_to(stage)
+        for name in sorted(dirs + names):
+            path = Path(folder) / name
+            if is_reparse(path):
+                raise SetupError("В подготовленных компонентах обнаружена ссылка.")
+            if path.is_dir():
+                directories.append((relative / name).as_posix())
+            elif path.is_file():
+                if relative / name != Path("config.json"):
+                    files.append((relative / name).as_posix())
+            else:
+                raise SetupError("В подготовленных компонентах обнаружен неизвестный файл.")
+    return {"schema": 1, "root": str(requested), "files": files, "dirs": directories}
+
+
+def check_reinstall_conflicts(stage, target):
+    for source in stage.iterdir():
+        dest = target / source.name
+        if not os.path.lexists(dest):
+            continue
+        if is_reparse(source) or is_reparse(dest) or not (source.is_dir() and dest.is_dir()):
+            raise SetupError(f"В папке уже есть {dest.name}. Ваш файл сохранён. Выберите другую папку.")
+        check_reinstall_conflicts(source, dest)
+
+
+def finish_install(target, control, plan, identity, verify=None, *, inventory=None, reinstall=False):
     stage = control / "stage"
+    if reinstall and stage.is_dir():
+        check_reinstall_conflicts(stage, target)
     for name in plan:
         if name != Path(name).name or name in (STATE, ".", "..") or not name:
             raise SetupError("Повреждён список файлов установки.")
         src, dst = stage / name, target / name
         if src.exists():
             if dst.exists():
-                raise SetupError(f"В папке уже есть {name}. Ваш файл сохранён. Выберите другую папку.")
-            src.rename(dst)
+                if not reinstall or not (src.is_dir() and dst.is_dir()):
+                    raise SetupError(f"В папке уже есть {name}. Ваш файл сохранён. Выберите другую папку.")
+                merge_prepared(src, dst)
+                src.rmdir()
+            else:
+                src.rename(dst)
         elif not dst.exists() and verify is None:
             raise SetupError("Неполная установка. Выберите другую пустую папку.")
     if verify is not None:
         verify()
+    if inventory is not None:
+        require_installed(target, UNINSTALL_EXE)
+        atomic_json(control / "uninstall.json", inventory)
     atomic_json(control / "installed.json", identity)
     (control / "publishing.json").unlink(missing_ok=True)
+    if reinstall:
+        (control / "uninstalled.json").unlink(missing_ok=True)
     # The receipt is durable. Remaining empty staging directories can be cleaned
     # together with the cache (and retried if a scanner is still holding them).
 
@@ -1176,7 +1205,8 @@ def has_interrupted_work(target, catalog):
     path = Path(target).expanduser()
     if not path.is_absolute():
         return False
-    path = windows_long_path(Path(os.path.abspath(path)))
+    requested = Path(os.path.abspath(path))
+    path = windows_long_path(requested)
     control = path / STATE
     work = control / "work"
     checkpoint = control / "progress.json"
@@ -1185,13 +1215,13 @@ def has_interrupted_work(target, catalog):
         return False
     if not work.is_dir() or not lock.is_file() or not checkpoint.is_file() or not valid_owner(control):
         return False
-    if any(entry != control for entry in path.iterdir()):
-        return False
-    if (control / "installed.json").exists() or (control / "publishing.json").exists():
+    if any(os.path.lexists(control / name) for name in ("installed.json", "publishing.json", "uninstalling.json")):
         return False
     try:
+        if any(entry != control for entry in path.iterdir()) and not previously_uninstalled(control, requested):
+            return False
         progress = json.loads(checkpoint.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
+    except (ValueError, OSError, SetupError):
         return False
     return isinstance(progress, dict) and progress.get("identity") == full_identity(full_selection(catalog))
 
@@ -1215,7 +1245,7 @@ def _cleanup_checkpoint(target, packages):
     control = root / STATE
     if root == root.parent or any(is_reparse(entry) for entry in (control, *control.parents)):
         return None
-    if any(os.path.lexists(control / name) for name in ("installed.json", "publishing.json")):
+    if any(os.path.lexists(control / name) for name in ("installed.json", "publishing.json", "uninstalling.json")):
         return None
     lock = control / "install.lock"
     if is_reparse(lock) or not lock.is_file() or not valid_owner(control):
@@ -1363,7 +1393,8 @@ def cleanup_after_install(control, packages):
 def install_full(target, catalog, media, notify=lambda label, value: None, lock=install_lock):
     packages = full_selection(catalog)
     return install_packages(resolve_install_target(target), packages, media, full_identity(packages), None,
-                            catalog["default_model"], catalog["default_language"], notify, "", lock)
+                            catalog["default_model"], catalog["default_language"], notify, "", lock,
+                            version=catalog.get("version"))
 
 
 def valid_owner(control):
@@ -1457,6 +1488,17 @@ def log_install_event(control, component, message):
         pass
 
 
+def complete_windows_registration(root, version):
+    if version is None or os.name != "nt":
+        return True
+    try:
+        register_installation(root, version)
+    except OSError as error:
+        log_install_event(windows_long_path(root) / STATE, "Windows", f"Не удалось зарегистрировать удаление: {error}")
+        return False
+    return True
+
+
 def rollback_failed_setup(target, packages, cause, notify):
     """Keep the original failure and roll back only while the same setup owns the lock."""
     checkpoint = _cleanup_checkpoint(target, packages)
@@ -1475,7 +1517,8 @@ def rollback_failed_setup(target, packages, cause, notify):
     return FatalInstallError(f"{cause}\nФайлы незавершённой установки удалены автоматически. Журнал сохранён.")
 
 
-def install_packages(target, packages, media, identity, profile, model, language, notify, token, lock=install_lock):
+def install_packages(target, packages, media, identity, profile, model, language, notify, token, lock=install_lock,
+                     *, version=None):
     requested = Path(os.path.abspath(Path(target).expanduser()))
     target = windows_long_path(requested)
     if target == target.parent or any(is_reparse(entry) for entry in (target, *target.parents)):
@@ -1491,19 +1534,26 @@ def install_packages(target, packages, media, identity, profile, model, language
     if is_reparse(control) or not valid_owner(control):
         raise SetupError("Эта папка занята. Выберите пустую папку.")
     with lock(control / "install.lock"):
+        if os.path.lexists(control / "uninstalling.json"):
+            raise SetupError("Сначала завершите начатое удаление Stenograff через настройки Windows.")
         if os.path.lexists(control / "discarding.json"):
             raise CancellationPending("Предыдущая очистка прервалась. Мастер завершит её при продолжении.")
         log_install_event(control, "setup", "Установка или возобновление")
         receipt = control / "installed.json"
         publishing = control / "publishing.json"
+        reinstall = previously_uninstalled(control, requested)
         if publishing.exists():
             previous = json.loads(publishing.read_text(encoding="utf-8"))
             if previous["identity"] != identity:
                 raise SetupError("Завершите прерванную установку прежним комплектом в этой папке.")
             verify = None
             if identity.get("edition") == "full" and not receipt.exists():
-                verify = lambda: verify_assembled(target, packages, media, control, notify)
-            finish_install(target, control, previous["paths"], identity, verify)
+                if reinstall:
+                    verify = lambda: check_installed_files(target, packages)
+                else:
+                    verify = lambda: verify_assembled(target, packages, media, control, notify)
+            finish_install(target, control, previous["paths"], identity, verify,
+                           inventory=previous.get("uninstall"), reinstall=reinstall)
         if receipt.exists():
             if json.loads(receipt.read_text(encoding="utf-8")) != identity:
                 raise SetupError("Здесь установлен другой комплект. Для новой установки выберите другую папку.")
@@ -1519,9 +1569,12 @@ def install_packages(target, packages, media, identity, profile, model, language
             cleanup_after_install(control, packages)
             if getattr(notify, "download_progress", None) is not None:
                 notify.download_progress(DownloadProgress(0, 0, "local"))
+            complete_windows_registration(requested, version)
             return requested
-        if any(path != control for path in target.iterdir()):
+        if not reinstall and any(path != control for path in target.iterdir()):
             raise SetupError("Папка не пуста. Выберите другую папку.")
+        if reinstall and os.path.lexists(target / "config.json"):
+            require_installed(target, "config.json")
         downloads = control / "downloads"
         stage = control / "stage"
         work, ready, checkpoint = control / "work", control / "ready", control / "progress.json"
@@ -1602,9 +1655,17 @@ def install_packages(target, packages, media, identity, profile, model, language
             notify("Завершаем подготовку файлов…", 100)
             if identity.get("edition") == "full":
                 verify_assembled(stage, packages, media, control, notify)
+            inventory = None
+            if version is not None:
+                require_installed(stage, UNINSTALL_EXE)
+                inventory = uninstall_inventory(stage, requested)
+            if reinstall and (target / "config.json").is_file():
+                (stage / "config.json").unlink()
+            if reinstall:
+                check_reinstall_conflicts(stage, target)
             paths = [entry.name for entry in stage.iterdir()]
-            atomic_json(publishing, {"paths": paths, "identity": identity})
-            finish_install(target, control, paths, identity)
+            atomic_json(publishing, {"paths": paths, "identity": identity, "uninstall": inventory})
+            finish_install(target, control, paths, identity, inventory=inventory, reinstall=reinstall)
             log_install_event(control, "setup", "Установка завершена")
         except Exception as exc:
             fatal = isinstance(exc, (FatalInstallError, ValueError, zipfile.BadZipFile, tarfile.TarError))
@@ -1623,6 +1684,7 @@ def install_packages(target, packages, media, identity, profile, model, language
                     log_install_event(control, active, f"Незавершённая распаковка сохранена: {cleanup_error}")
             raise
         cleanup_after_install(control, packages)
+        complete_windows_registration(requested, version)
     return requested
 
 
@@ -1642,13 +1704,15 @@ def launch_installed(root):
 
 
 def connect_speakers(root, token, notify, lock=install_lock):
-    from setup_speakers import _NoRedirect, download_speakers, ModelAccessError
+    from setup_speakers import FILES, _directory, _NoRedirect, download_speakers, ModelAccessError
 
     root = windows_long_path(Path(root).resolve())
     config = root / "config.json"
     if not config.is_file() or not (root / STATE / "installed.json").is_file():
         raise SetupError("Сначала завершите установку Stenograff.")
     with lock(root / STATE / "install.lock"):
+        if os.path.lexists(root / STATE / "uninstalling.json"):
+            raise SetupError("Сначала завершите начатое удаление Stenograff.")
         log_install_event(root / STATE, "Community-1", "Проверка доступа")
         try:
             download_speakers(root, token.strip(), notify, opener=setup_tls.build_opener(_NoRedirect()),
@@ -1659,6 +1723,16 @@ def connect_speakers(root, token, notify, lock=install_lock):
         except ModelAccessError as exc:
             log_install_event(root / STATE, "Community-1", str(exc))
             raise SetupError(str(exc)) from None
+        inventory = root / STATE / "uninstall.json"
+        if inventory.is_file() and not is_reparse(inventory):
+            directory = _directory(root).relative_to(root)
+            paths = [directory / name for name, _, _ in FILES] + [directory / ".ready"]
+            owned = json.loads(inventory.read_text(encoding="utf-8"))
+            owned["files"] = sorted(set(owned["files"]) | {path.as_posix() for path in paths})
+            owned["dirs"] = sorted(set(owned["dirs"]) | {
+                parent.as_posix() for path in paths for parent in path.parents if parent != Path(".")
+            })
+            atomic_json(inventory, owned)
         settings = json.loads(config.read_text(encoding="utf-8"))
         settings.update(hf_token=token.strip(), diarize=True)
         atomic_json(config, settings)

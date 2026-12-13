@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
@@ -165,6 +166,28 @@ def relink_recording(old_source: Path, new_source: Path, *,
         alias = {"recording_id": original.recording_id, "source_path": str(new_source)}
         queue_state.atomic_write_json(recordings_dir() / "links" / f"{_key(new_source, stamp)}.json", alias)
         return original
+
+
+@contextmanager
+def preserve_renamed_recording(source: Path, destination: Path, stamp: queue_state.FileFingerprint):
+    """Prepare the alias before renaming, and remove new card files on failure."""
+    with _lock, ExitStack() as rollback:
+        original, original_payload = _load(source, stamp)
+        target, target_payload = _load(destination, stamp)
+        if target.recording_id != original.recording_id:
+            if target_payload:
+                raise ValueError("У нового имени уже есть другая карточка записи.")
+            if not original_payload:
+                card = recordings_dir() / f"{original.recording_id}.json"
+                save_recording(source, ensure_card=True)
+                rollback.callback(card.unlink, missing_ok=True)
+            alias = recordings_dir() / "links" / f"{_key(destination, stamp)}.json"
+            queue_state.atomic_write_json(alias, {
+                "recording_id": original.recording_id, "source_path": str(destination),
+            })
+            rollback.callback(alias.unlink, missing_ok=True)
+        yield
+        rollback.pop_all()
 
 
 def relocate_entry(entry: queue_state.QueueEntry, destination: Path, *, edited=None,

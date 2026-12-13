@@ -1,5 +1,6 @@
 """Build Stenograff Setup for Windows with pinned FFmpeg and CPython resources."""
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from setup_integration import UNINSTALL_EXE
 from setup_media import FILES as MEDIA_FILES, PYTHON_RESOURCE_ID, RESOURCE_ID, media_stream
 
 ROOT = Path(__file__).resolve().parent
@@ -24,7 +26,7 @@ APP_FILES = (
     "app.py", "transcribe.py", "paths.py", "cli_anim.py", "setup_speakers.py", "setup_sizes.py",
     "windows_paths.py", "logo_stenograf.png",
     "LICENSE", "assets/app.ico", "assets/launcher.ico", "assets/checked.svg",
-    "assets/partial.svg",
+    "assets/partial.svg", "ui/recording_rename.py",
 )
 GUIDE_FILES = ("index.html", "accept.png", "token-list.png", "token.png", "settings.png",
                "LICENSE-Apache-2.0.txt")
@@ -97,7 +99,7 @@ def application_sources():
     ).decode("utf-8").split("\0")
     if "ui/main_window.py" not in tracked:
         raise ValueError("Build from the product's Git working tree")
-    for name in (*APP_FILES, *(path for path in tracked if path)):
+    for name in dict.fromkeys((*APP_FILES, *(path for path in tracked if path))):
         yield ROOT / name
     yield from guide_paths()
     digest = hashlib.sha256()
@@ -109,14 +111,22 @@ def application_sources():
         raise ValueError("Unexpected content in the Russian/English Punkt tables")
 
 
-def write_application(scratch):
+def write_application(scratch, uninstaller=None):
+    members = {}
+    for file in application_sources():
+        if not file.resolve().is_relative_to(ROOT):
+            raise ValueError(f"Application file resolves outside the project: {file}")
+        members[file.relative_to(ROOT).as_posix()] = file
+    if uninstaller is not None:
+        with uninstaller.open("rb") as stream:
+            if stream.read(2) != b"MZ":
+                raise ValueError("The uninstaller is missing its Windows executable header")
+        members[UNINSTALL_EXE] = uninstaller
     path = scratch / "app.zip"
     installed_size = 0
     with zipfile.ZipFile(path, "x", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for file in sorted(application_sources(), key=lambda p: p.relative_to(ROOT).as_posix()):
-            if not file.resolve().is_relative_to(ROOT):
-                raise ValueError(f"Application file resolves outside the project: {file}")
-            info = zipfile.ZipInfo(file.relative_to(ROOT).as_posix())
+        for name, file in sorted(members.items()):
+            info = zipfile.ZipInfo(name)
             info.create_system = 0
             info.external_attr = 0x20
             data = file.read_bytes()
@@ -217,6 +227,17 @@ def python_archive_info(source, spec):
     return {"embedded_python": spec["sha256"], "python_installed_size": installed_size}
 
 
+def application_version():
+    app = ast.parse((ROOT / "app.py").read_text(encoding="utf-8"))
+    for node in ast.walk(app):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "setApplicationVersion" and len(node.args) == 1):
+            value = node.args[0]
+            if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value:
+                return value.value
+    raise ValueError("The application must declare its version in app.py")
+
+
 def make_manifest(app, ffmpeg, python=None):
     catalog = json.loads((PACKAGING / "asr-models.json").read_text(encoding="utf-8"))
     profiles = {name: "runtime-" + name for name in ("cpu", "cuda")}
@@ -235,10 +256,26 @@ def make_manifest(app, ffmpeg, python=None):
     for model, spec in catalog.items():
         parts[models[model]] = asr_files(spec)
     return {
-        "format": 1, "components": parts, "common": ["app", "ffmpeg"],
+        "format": 1, "version": application_version(), "components": parts, "common": ["app", "ffmpeg"],
         "profiles": profiles, "models": models, "languages": {"ru": "align-ru", "en": "align-en"},
         "default_model": "small", "default_language": "ru",
     }
+
+
+def pyinstaller_command(scratch, name):
+    return [
+        sys.executable, "-m", "PyInstaller", "--onefile", "--windowed",
+        "--name", name, "--icon", str(ROOT / "assets/launcher.ico"),
+        "--workpath", str(scratch / "work"), "--specpath", str(scratch),
+        "--distpath", str(scratch / "dist"),
+    ]
+
+
+def build_uninstaller(scratch, env):
+    cmd = pyinstaller_command(scratch, Path(UNINSTALL_EXE).stem)
+    cmd.append(str(ROOT / "setup_uninstall.py"))
+    subprocess.run(cmd, check=True, env=env, cwd=ROOT)
+    return scratch / "dist" / UNINSTALL_EXE
 
 
 def build(output, ffmpeg_archive=None, python_archive=None):
@@ -270,15 +307,13 @@ def build(output, ffmpeg_archive=None, python_archive=None):
             except OSError:
                 shutil.copyfile(python_archive, python_resource)
         python = python_archive_info(python_resource, python_spec)
-        app = write_application(scratch)
+        env = dict(os.environ, TEMP=temp, TMP=temp, TMPDIR=temp, PYINSTALLER_CONFIG_DIR=temp)
+        app = write_application(scratch, build_uninstaller(scratch, env))
         manifest_path = scratch / MANIFEST
         manifest_path.write_text(json.dumps(make_manifest(app, ffmpeg, python), indent=2) + "\n", encoding="utf-8")
         inputs += [(manifest_path, "."), (scratch / "app.zip", ".")]
-        cmd = [
-            sys.executable, "-m", "PyInstaller", "--onefile", "--windowed",
-            "--name", EXE_NAME, "--icon", str(ROOT / "assets/launcher.ico"),
-            "--workpath", str(scratch / "work"), "--specpath", str(scratch),
-            "--distpath", str(scratch / "dist"), "--paths", str(libraries),
+        cmd = pyinstaller_command(scratch, EXE_NAME) + [
+            "--paths", str(libraries),
             "--hidden-import", "truststore._windows", "--hidden-import", "runtime_install",
             "--exclude-module", "pip", "--exclude-module", "urllib3", "--exclude-module", "requests",
             "--hidden-import", "setup_wizard_ui", "--hidden-import", "setup_speakers",
@@ -288,7 +323,6 @@ def build(output, ffmpeg_archive=None, python_archive=None):
         for source, destination in inputs:
             cmd.extend(["--add-data", f"{source}{os.pathsep}{destination}"])
         cmd.append(str(ROOT / "setup_windows.py"))
-        env = dict(os.environ, TEMP=temp, TMP=temp, TMPDIR=temp, PYINSTALLER_CONFIG_DIR=temp)
         subprocess.run(cmd, check=True, env=env, cwd=ROOT)
         filename = EXE_NAME + ".exe"
         # Expose only complete builds and keep any previous EXE intact on failure.

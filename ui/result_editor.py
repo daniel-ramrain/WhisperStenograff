@@ -212,6 +212,10 @@ class ResultEditor(QWidget):
         self._dirty = dirty
         self._update_header()
 
+    def rename_source(self, path: Path):
+        self._source_path = path
+        self.set_dirty(False)
+
     def _update_header(self):
         if self._result is None:
             return

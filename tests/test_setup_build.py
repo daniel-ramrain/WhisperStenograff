@@ -25,6 +25,7 @@ def current_model_names():
 
 def test_installer_covers_each_backend_language_and_model():
     manifest = build.make_manifest({}, {"embedded": True})
+    assert manifest["version"] == build.application_version()
     assert set(manifest["profiles"]) == {"cpu", "cuda"}
     assert set(manifest["languages"]) == {"ru", "en"}
     assert set(manifest["models"]) == current_model_names()
@@ -93,6 +94,7 @@ def test_support_bundle_keeps_both_installer_logs(tmp_path, monkeypatch):
 def test_application_payload_excludes_private_source_tree_data():
     sources = {path.relative_to(build.ROOT) for path in build.application_sources()}
     assert Path("ui/main_window.py") in sources
+    assert Path("ui/recording_rename.py") in sources
     assert Path("packaging/hf-guide/index.html") in sources
     for language in ("english", "russian"):
         assert Path(f"assets/nltk_data/tokenizers/punkt_tab/{language}/ortho_context.tab") in sources
@@ -128,6 +130,26 @@ def test_same_application_has_same_identity_across_checkout_dates_and_file_order
         out.mkdir()
         identities.append(build.write_application(out))
     assert identities[0] == identities[1]
+
+
+def test_application_archive_includes_built_uninstaller(tmp_path, monkeypatch):
+    source = tmp_path / "app.py"
+    source.write_bytes(b"application")
+    uninstaller = tmp_path / "compiled" / build.UNINSTALL_EXE
+    uninstaller.parent.mkdir()
+    payload = b"MZsample uninstaller"
+    uninstaller.write_bytes(payload)
+    monkeypatch.setattr(build, "ROOT", tmp_path)
+    monkeypatch.setattr(build, "application_sources", lambda: [source])
+
+    manifest = build.write_application(tmp_path, uninstaller)
+
+    assert manifest["installed_size"] == len(source.read_bytes()) + len(payload)
+    archive_path = tmp_path / manifest["filename"]
+    with zipfile.ZipFile(archive_path) as archive:
+        assert set(archive.namelist()) == {"app.py", build.UNINSTALL_EXE}
+        assert archive.read(build.UNINSTALL_EXE) == payload
+    assert manifest["sha256"] == hashlib.sha256(archive_path.read_bytes()).hexdigest()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource test")

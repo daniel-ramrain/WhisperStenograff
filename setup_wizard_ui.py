@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
 import setup_windows as engine
+from setup_integration import create_desktop_shortcut
 from setup_sizes import GIB, MIB, transfer_progress, transfer_size
 from setup_speakers import FILES as SPEAKER_FILES
 
@@ -110,8 +111,9 @@ class SetupWizard:
         self.diagnostic = []
         self.target = None
         self.path = tk.StringVar(win, value=str(
-            (Path("D:/") if Path("D:/").is_dir() else Path.home()) / "Apps" / "Stenograff"))
+            (Path("D:/") if Path("D:/").is_dir() else Path.home()) / "Stenograff"))
         self.token = tk.StringVar(win)
+        self.desktop_shortcut = tk.BooleanVar(win, value=False)
         self.secret_state = "empty"
         self.skip_requested = False
         self._layout()
@@ -159,6 +161,8 @@ class SetupWizard:
                   foreground=[("disabled", "#a9afc0")])
         style.configure("TEntry", padding=7, foreground=FG, fieldbackground="#191a29",
                         insertcolor=FG, bordercolor=STROKE)
+        style.configure("Finish.TCheckbutton", font=("Segoe UI", 10), background=BG, foreground=FG)
+        style.map("Finish.TCheckbutton", background=[("active", BG)], foreground=[("disabled", MUTED)])
         style.configure("Horizontal.TProgressbar", background=ACCENT, troughcolor="#3d4055",
                         borderwidth=0, thickness=7)
         style.configure("Overall.Horizontal.TProgressbar", thickness=11)
@@ -214,7 +218,7 @@ class SetupWizard:
         entry.pack(fill="x", pady=(5, 14))
         self.path_entry = ttk.Entry(entry, textvariable=self.path, font=("Segoe UI", 11))
         self.path_entry.pack(side="left", fill="x", expand=True)
-        self.browse_btn = ttk.Button(entry, text="Выбрать…", command=self._browse)
+        self.browse_btn = ttk.Button(entry, text="Выбрать место…", command=self._browse)
         self.browse_btn.pack(side="right", padx=(7, 0))
         stats = _card(self.content)
         stats.pack(fill="x")
@@ -251,11 +255,14 @@ class SetupWizard:
         self.kit_toggle.configure(text=prefix+"  6 моделей Whisper · CPU и NVIDIA · русский и английский")
 
     def _browse(self):
-        entered = Path(self.path.get())
-        initial = next((p for p in (entered, *entered.parents) if p.is_dir()), Path.home())
-        value = filedialog.askdirectory(parent=self.win, initialdir=str(initial), mustexist=False)
+        entered = Path(self.path.get().strip())
+        initial = Path.home()
+        if entered.is_absolute():
+            initial = next((parent for parent in entered.parents if parent.is_dir()), initial)
+        value = filedialog.askdirectory(parent=self.win, title="Где создать папку Stenograff?",
+                                        initialdir=str(initial), mustexist=True)
         if value:
-            self.path.set(value)
+            self.path.set(str(Path(value) / "Stenograff"))
 
     def _schedule_estimate(self, *path_change):
         if path_change:
@@ -278,6 +285,7 @@ class SetupWizard:
         def work():
             path = None
             can_discard = False
+            will_create = False
             try:
                 entered = Path(text)
                 if not text or not entered.is_absolute() or entered == entered.parent:
@@ -285,14 +293,15 @@ class SetupWizard:
                 path = engine.resolve_install_target(entered)
                 can_discard = engine.cleanup_candidate(path, self.catalog)
                 data = engine.full_space(path, self.catalog, self.media)
+                will_create = not path.exists()
                 interrupted_work = data.free < data.needed and engine.has_interrupted_work(path, self.catalog)
             except (OSError, ValueError, engine.SetupError) as exc:
-                self.events.put(("space", request, path, None, exc, False, can_discard))
+                self.events.put(("space", request, path, None, exc, False, can_discard, False))
             else:
-                self.events.put(("space", request, path, data, None, interrupted_work, can_discard))
+                self.events.put(("space", request, path, data, None, interrupted_work, can_discard, will_create))
         threading.Thread(target=work, daemon=True).start()
 
-    def _show_space(self, request, path, data, err, interrupted_work, can_discard):
+    def _show_space(self, request, path, data, err, interrupted_work, can_discard, will_create):
         if self.screen != "folder" or request != self.estimate_request or self.busy:
             return
         self.space_pending = False
@@ -337,6 +346,8 @@ class SetupWizard:
             message += f"\nМастер использует папку {path}"
         elif can_discard and not err:
             message += "\nНайдены файлы предыдущей загрузки."
+        if will_create and not err:
+            message += "\nПапка будет создана после нажатия «Скачать и установить»."
         if self.unfinished_target is not None:
             message += "\nПри закрытии мастера файлы незавершённой установки будут удалены."
         self.values[2].configure(fg=OK if enough else WARN)
@@ -576,7 +587,16 @@ class SetupWizard:
             if self.estimate is not None and self.estimate.installed is not None:
                 summary += f" Установленный комплект занимает {_installed_size(self.estimate.installed)}."
             self.progress_msg.configure(text=summary, fg=OK)
-            self.actions("Закрыть", self.close, "Продолжить", self.speakers)
+            self.desktop_shortcut.set(False)
+            self.shortcut_check = ttk.Checkbutton(self.content, text="Создать ярлык на рабочем столе",
+                                                  variable=self.desktop_shortcut, style="Finish.TCheckbutton")
+            self.shortcut_check.pack(anchor="w", pady=(10, 0), after=self.progress_msg)
+            self.integration_msg = _text(self.content, color=MUTED, wrap=670)
+            self.integration_msg.pack(fill="x", pady=(4, 0), after=self.shortcut_check)
+            self.windows_registered = engine.complete_windows_registration(self.target, self.catalog.get("version"))
+            if not self.windows_registered:
+                self.integration_msg.configure(text="Windows пока не добавила Stenograff в список приложений.")
+            self.actions("Закрыть", self.close, "Продолжить", self._confirm_finish)
             return
         if kind == "occupied":
             self.unfinished_target = None
@@ -619,6 +639,33 @@ class SetupWizard:
                          "Продолжить загрузку", self.start_install)
         else:
             self.actions("Закрыть", self.close, "Продолжить загрузку", self.start_install)
+
+    def _confirm_finish(self):
+        if not self.windows_registered:
+            self.windows_registered = engine.complete_windows_registration(self.target, self.catalog.get("version"))
+        if not self.desktop_shortcut.get():
+            self._open_speakers_after_install()
+            return
+        self.primary.state(["disabled"])
+        self.shortcut_check.state(["disabled"])
+        self.integration_msg.configure(text="Создаём ярлык…", fg=MUTED)
+        target = self.target
+        self._start_worker("desktop_shortcut", lambda _: create_desktop_shortcut(target))
+
+    def _open_speakers_after_install(self):
+        self.speakers()
+        if not self.windows_registered:
+            self.speaker_msg.configure(
+                text="Для удаления используйте Uninstall Stenograff.exe в папке установки.", fg=WARN)
+
+    def _desktop_shortcut_finished(self, kind, value):
+        if kind == "done":
+            self._open_speakers_after_install()
+            return
+        self.shortcut_check.state(["!disabled"])
+        self.primary.state(["!disabled"])
+        self._remember(f"Не удалось создать ярлык. {value}")
+        self.integration_msg.configure(text="Не удалось создать ярлык. Повторите попытку или снимите флажок.", fg=WARN)
 
     def speakers(self):
         self._screen("speakers", "Разметка спикеров", "Подключить разметку спикеров",
@@ -915,6 +962,8 @@ class SetupWizard:
                     self._cancel_finished(kind, args[0])
                 elif name == "install":
                     self._install_finished(kind, args[0])
+                elif name == "desktop_shortcut":
+                    self._desktop_shortcut_finished(kind, args[0])
                 elif name == "discard_speakers" and kind == "done":
                     self.secret_state = "empty"
                     self.secret.state(["!disabled"])

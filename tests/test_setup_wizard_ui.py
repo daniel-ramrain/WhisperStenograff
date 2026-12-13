@@ -60,6 +60,51 @@ def titlebar_close(wizard):
     wizard.win.tk.call(callback)
 
 
+def test_choose_parent_and_edit_full_path_dont_create_folders_before_install(interpreter, tmp_path, kit, monkeypatch):
+    catalog, media = kit
+    catalog["profiles"]["cuda"] = catalog["profiles"]["cpu"]
+    parent = tmp_path / "Мои программы"
+    parent.mkdir()
+    suggested = parent / "Stenograff"
+    target = tmp_path / "Другая папка" / "Тестовая версия"
+    choices = []
+
+    def choose_parent(**options):
+        choices.append(options)
+        return str(parent)
+
+    monkeypatch.setattr(ui.filedialog, "askdirectory", choose_parent)
+    win = tk.Toplevel(interpreter)
+    win.withdraw()
+    w = ui.SetupWizard(win, media, catalog)
+    try:
+        default_parent = Path("D:/") if Path("D:/").is_dir() else Path.home()
+        assert Path(w.path.get()) == default_parent / "Stenograff"
+        assert w.browse_btn.cget("text") == "Выбрать место…"
+
+        w.browse_btn.invoke()
+        wait(w, lambda: w.estimated_target == suggested and w.estimate is not None)
+        assert choices[0]["mustexist"] is True
+        assert Path(w.path.get()) == suggested
+        assert "Папка будет создана после нажатия" in w.space_msg.cget("text")
+        assert not suggested.exists()
+
+        w.path_entry.delete(0, "end")
+        w.path_entry.insert(0, str(target))
+        wait(w, lambda: w.estimated_target == target and w.estimate is not None)
+        assert not target.parent.exists()
+        assert w.primary.cget("text") == "Скачать и установить"
+
+        w.primary.invoke()
+        wait(w, lambda: w.title.cget("text") == "Stenograff установлен")
+        assert (target / ui.engine.STATE / "installed.json").is_file()
+        assert not suggested.exists()
+    finally:
+        if w.alive:
+            w.close()
+            wait(w, lambda: not w.alive)
+
+
 def test_preflight_blames_disk_and_rechecks_after_cleanup(wizard, monkeypatch):
     w = wizard
     monkeypatch.setattr(ui.engine, "full_space", lambda *_: SetupSpace(11*ui.GIB, 32*ui.GIB, 22*ui.GIB, 16*ui.GIB))
@@ -474,6 +519,47 @@ def test_durable_pause_retry_and_continue_without_token(wizard, monkeypatch):
     monkeypatch.setattr(ui.engine, "launch_installed", launched.append)
     w.secondary.invoke()
     assert launched == [seen[0]]
+
+
+@pytest.mark.parametrize(("checked", "continue_setup"), [(False, True), (True, False), (True, True)])
+def test_desktop_shortcut_requires_checked_and_confirmed_installation(wizard, monkeypatch, checked, continue_setup):
+    w = wizard
+    target = Path(w.path.get())
+    created = []
+    monkeypatch.setattr(ui, "create_desktop_shortcut", created.append)
+    monkeypatch.setattr(ui.engine, "complete_windows_registration", lambda *_: True)
+    w.progress_screen()
+    w._install_finished("done", target)
+    assert not w.desktop_shortcut.get()
+    if checked:
+        w.shortcut_check.invoke()
+    assert created == []
+
+    if continue_setup:
+        w.primary.invoke()
+        wait(w, lambda: w.screen == "speakers")
+    else:
+        titlebar_close(w)
+        wait(w, lambda: not w.alive)
+    assert created == ([target] if checked and continue_setup else [])
+
+
+def test_registration_can_be_retried_on_continue(wizard, monkeypatch):
+    w = wizard
+    attempts = []
+    target = Path(w.path.get())
+
+    def register(root, version):
+        attempts.append(root)
+        return len(attempts) > 1
+
+    monkeypatch.setattr(ui.engine, "complete_windows_registration", register)
+    w.progress_screen()
+    w._install_finished("done", target)
+    assert "список приложений" in w.integration_msg.cget("text")
+    w.primary.invoke()
+    assert w.screen == "speakers"
+    assert attempts == [target, target]
 
 
 @pytest.mark.parametrize(("received", "total", "phase", "eta", "status", "percent"), [

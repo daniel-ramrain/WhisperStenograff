@@ -14,6 +14,17 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 
+function Test-GitLocation([string]$Path) {
+    $folder = [IO.DirectoryInfo]::new($Path)
+    while ($null -ne $folder) {
+        if (Test-Path -LiteralPath (Join-Path $folder.FullName '.git')) {
+            return $true
+        }
+        $folder = $folder.Parent
+    }
+    return $false
+}
+
 function Show-Confirm($title, $msg) {
     # Try WinForms first (always present on a stock Windows install).
     try {
@@ -54,6 +65,10 @@ function Show-Confirm($title, $msg) {
 # --------------------------------------------------------------- stage 1: ask
 if (-not $Run) {
     $proj = Split-Path -Parent $MyInvocation.MyCommand.Path
+    if (Test-GitLocation $proj) {
+        Write-Warning 'Удаление заблокировано: папка находится внутри Git-репозитория.'
+        return
+    }
 
     Write-Host ""
     Write-Host "  WhisperStenograff — удаление" -ForegroundColor Cyan
@@ -91,6 +106,11 @@ if ([string]::IsNullOrWhiteSpace($Proj) -or -not (Test-Path -LiteralPath $Proj))
     return
 }
 $Proj = (Resolve-Path -LiteralPath $Proj).Path.TrimEnd('\')
+
+if (Test-GitLocation $Proj) {
+    Write-Warning 'Удаление заблокировано: папка находится внутри Git-репозитория.'
+    return
+}
 
 # Let the launching console/app release file handles.
 Start-Sleep -Seconds 1

@@ -7,8 +7,9 @@ import time
 from dataclasses import replace
 
 import pytest
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QCloseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from transcribe import Step, TranscriptionCancelled, TranscribeResult
@@ -1142,6 +1143,139 @@ def test_locating_moved_file_keeps_queue_slot_mark_and_edited_result(
         logging.getLogger().removeHandler(reopened._log_panel.log_handler)
         reopened.close()
         reopened.deleteLater()
+
+
+def test_queue_rename_with_f2_keeps_draft_and_exports_under_new_name(window, tmp_path, sample_result, monkeypatch):
+    w = window
+    old, other = (media(tmp_path, name) for name in ("Старое.wav", "Вторая.wav"))
+    old.write_bytes(b"first recording")
+    w._file_queue.add_paths([old, other], animate=False)
+    w._queue_toggle.setChecked(True)
+    w._file_queue.select_file(0)
+    w._file_queue.set_checked_paths([old])
+    w._on_file_finished(0, sample_result, queue_state.file_fingerprint(old))
+    w._save_note(old, "Примечание к записи")
+    w._result_editor._table.item(0, 2).setText("Правка перед переименованием")
+    old_text = w._run_output_dir / f"{old.stem}.txt"
+    previous_export = old_text.read_bytes()
+    new = old.with_name("Интервью.wav")
+    opened = []
+
+    def enter_name(*args):
+        opened.append(args[2])
+        return new.stem, True
+
+    monkeypatch.setattr(main_window.QInputDialog, "getText", enter_name)
+    monkeypatch.setattr(QMessageBox, "warning", lambda _, title, message: pytest.fail(f"{title}: {message}"))
+    w._file_queue._list.setFocus()
+    QApplication.processEvents()
+    QTest.keyClick(w._file_queue._list, Qt.Key.Key_F2)
+
+    assert opened == ["Новое имя файла без расширения .wav"]
+    assert not old.exists() and new.read_bytes() == b"first recording"
+    assert w._file_queue.files == [new, other]
+    assert w._file_queue.checked_paths() == [new]
+    assert w._file_queue.statuses == [FileStatus.DONE, FileStatus.PENDING]
+    assert w._open_path == new
+    assert "Интервью.wav" in w._result_editor._header.text()
+    assert "Есть правки" not in w._result_editor._header.text()
+    assert queue_state.load_queue()[0].completion.is_current(new)
+    for extension, check in w._format_checks.items():
+        check.setChecked(extension == "txt")
+    w._on_export_all()
+    assert old_text.read_bytes() == previous_export
+    assert "Правка перед переименованием" in (w._run_output_dir / "Интервью.txt").read_text(encoding="utf-8")
+
+    reopened = main_window.MainWindow()
+    try:
+        reopened._show_workspace()
+        reopened._file_queue.select_file(0)
+        assert reopened._open_path == new
+        assert reopened._result_editor._table.item(0, 2).text() == "Правка перед переименованием"
+        assert reopened._metadata_for(new).user_note == "Примечание к записи"
+    finally:
+        logging.getLogger().removeHandler(reopened._log_panel.log_handler)
+        reopened.close()
+        reopened.deleteLater()
+
+
+def test_paused_speaker_queue_resumes_using_renamed_source(window, tmp_path, sample_result, monkeypatch):
+    w = window
+    old = media(tmp_path, "Беседа.wav")
+    new = old.with_name("Встреча.wav")
+    w._file_queue.add_paths([old], animate=False)
+    w._file_queue.select_file(0)
+    result = replace(sample_result, diarization_pending=True)
+    w._active_text_first = True
+    w._on_file_finished(0, result, queue_state.file_fingerprint(old))
+    w._active_text_first = False
+    w._run_paths = {old}
+    w._batch_text = {old}
+    w._batch_speakers = {old}
+    w._resume_first_path = old
+    w._queue_paused = True
+    w._result_editor._table.item(0, 2).setText("Уточнённая реплика")
+    monkeypatch.setattr(main_window.QInputDialog, "getText", lambda *args: (new.stem, True))
+    monkeypatch.setattr(QMessageBox, "warning", lambda _, title, message: pytest.fail(f"{title}: {message}"))
+    w._rename_queue_recording(old)
+    assert w._queue_paused and w._run_paths == {new}
+    assert w._resume_first_path == new
+    assert w._file_queue.statuses == [FileStatus.TEXT_READY]
+    assert w._needs_speaker_pass(new)
+    assert queue_state.load_queue()[0].auto_speakers
+    called = []
+
+    class Engine:
+        def diarize_result(self, path, text, config, **kwargs):
+            called.append((path, text.segments[0].text))
+            segments = [replace(segment, speaker="SPEAKER_05") for segment in text.segments]
+            return replace(text, segments=segments, diarization_pending=False)
+
+    monkeypatch.setattr(w, "_ensure_engine", Engine)
+    w._resume_btn.click()
+    wait_for(lambda: w._worker is None)
+    assert called == [(new, "Уточнённая реплика")]
+    assert w._file_queue.statuses == [FileStatus.DONE]
+    saved = queue_state.load_queue()[0].completion
+    assert saved.is_current(new)
+    segment = main_window.load_json_result(saved.json_path).segments[0]
+    assert (segment.text, segment.speaker) == ("Уточнённая реплика", "SPEAKER_05")
+
+
+def test_recording_menu_renames_the_clicked_row_without_changing_selection(window, tmp_path, monkeypatch):
+    w = window
+    first, second = (media(tmp_path, name) for name in ("first.wav", "second.wav"))
+    panel = w._file_queue
+    panel.add_paths([first, second], animate=False)
+    w._queue_toggle.setChecked(True)
+    panel.select_file(0)
+    QApplication.processEvents()
+    second_row = panel._list.visualItemRect(panel._list.item(1)).center()
+
+    def open_rename_menu(enabled):
+        panel._list.customContextMenuRequested.emit(second_row)
+        menu = QApplication.activePopupWidget()
+        assert isinstance(menu, main_window.QMenu)
+        action, = menu.actions()
+        assert action.text() == "Переименовать файл…"
+        assert action.isEnabled() == enabled
+        menu.hide()
+        if enabled:
+            action.trigger()
+
+    monkeypatch.setattr(main_window.QInputDialog, "getText", lambda *args: ("meeting", True))
+    monkeypatch.setattr(QMessageBox, "warning", lambda _, title, message: pytest.fail(f"{title}: {message}"))
+    w._batch_export = object()
+    try:
+        open_rename_menu(enabled=False)
+        assert second.is_file()
+    finally:
+        w._batch_export = None
+    open_rename_menu(enabled=True)
+    new = second.with_name("meeting.wav")
+    assert new.is_file() and not second.exists()
+    assert panel.files == [first, new]
+    assert panel.selected_path == w._open_path == first
 
 
 @pytest.mark.parametrize("legacy", [False, True])

@@ -229,7 +229,7 @@ def test_repairs_only_damaged_component_before_success(tmp_path, kit, monkeypatc
             raise setup.SetupError("pause for repair")
 
     if when == "publication":
-        def stop_after_model(target, control, plan, identity):
+        def stop_after_model(target, control, plan, identity, **options):
             (control / "stage/models-cache").rename(target / "models-cache")
             raise OSError("pause for repair")
         with monkeypatch.context() as during:

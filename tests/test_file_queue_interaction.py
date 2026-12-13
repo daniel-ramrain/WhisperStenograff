@@ -26,6 +26,68 @@ def panel(queue_app, monkeypatch):
     panel.deleteLater()
 
 
+def test_empty_queue_keeps_header_at_top_and_accepts_a_drop(panel, queue_app, tmp_path):
+    header_top = panel._header.geometry().top()
+    body_height = panel._queue_body.height()
+    panel.resize(panel.width(), panel.height() + 300)
+    queue_app.processEvents()
+    assert panel._header.geometry().top() == header_top
+    assert panel._queue_body.height() == body_height + 300
+    assert panel._drop_hint.isVisible()
+    assert not panel._search.isVisible()
+    assert not panel._filter.isVisible()
+    assert not panel._all_check.isVisible()
+    assert not panel._prune_btn.isVisible()
+
+    source = tmp_path / "added.wav"
+    source.touch()
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(source))])
+    center = panel._drop_hint.mapTo(panel, panel._drop_hint.rect().center())
+    for event_type in (QDragEnterEvent, QDragMoveEvent, QDropEvent):
+        position = QPointF(center) if event_type is QDropEvent else center
+        event = event_type(position, Qt.DropAction.CopyAction, mime,
+                           Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(panel, event)
+        assert event.isAccepted()
+    assert panel.files == [source]
+    assert panel._list.isVisible()
+    assert panel._search.isVisible()
+    assert panel._prune_btn.isVisible()
+    assert not panel._drop_hint.isVisible()
+
+
+def test_no_matches_can_reset_filters_without_losing_marks(panel, tmp_path):
+    source = tmp_path / "meeting.wav"
+    panel.add_paths([source], animate=False)
+    panel.set_checked_paths([source])
+    panel._search.setText("missing")
+    panel._filter.setCurrentText(FileStatus.DONE)
+    assert not panel.visible_paths()
+    assert panel._no_matches.isVisible()
+    assert panel._search.isVisible()
+    assert not panel._drop_hint.isVisible()
+    assert not panel._all_check.isEnabled()
+
+    QTest.mouseClick(panel._reset_filters_btn, Qt.MouseButton.LeftButton)
+    assert not panel._search.text()
+    assert panel._filter.currentIndex() == 0
+    assert panel.visible_paths() == [source]
+    assert panel.checked_paths() == [source]
+    assert panel._list.isVisible()
+
+    panel._search.setText("meeting")
+    panel._filter.setCurrentText(FileStatus.PENDING)
+    panel._remove([0])
+    assert panel._drop_hint.isVisible()
+    assert not panel._search.isVisible()
+    assert not panel._search.text()
+    assert panel._filter.currentIndex() == 0
+    panel.add_paths([tmp_path / "another.wav"], animate=False)
+    assert panel.visible_paths() == panel.files
+    assert panel._list.isVisible()
+
+
 def test_restoring_before_show_waits_for_a_real_selection(queue_app, monkeypatch, tmp_path):
     monkeypatch.setattr(FileQueuePanel, "_find_ffprobe", staticmethod(lambda: None))
     panel = FileQueuePanel()

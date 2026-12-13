@@ -14,11 +14,11 @@ from pathlib import Path
 from PySide6.QtCore import (
     QEasingCurve, QModelIndex, QProcess, QSignalBlocker, Qt, QTimer, QUrl, QVariantAnimation, Signal,
 )
-from PySide6.QtGui import QColor, QFontMetrics, QPainter
+from PySide6.QtGui import QColor, QFontMetrics, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QCheckBox,
     QGraphicsOpacityEffect, QListWidget, QListWidgetItem, QFileDialog, QLabel, QProgressBar,
-    QFrame, QLineEdit, QComboBox, QMenu, QToolButton,
+    QFrame, QLineEdit, QComboBox, QMenu, QStackedWidget, QToolButton,
 )
 
 from transcribe import SUPPORTED_EXTENSIONS
@@ -276,6 +276,7 @@ class FileQueuePanel(QWidget):
     durations_changed = Signal()
     prune_requested = Signal(bool)
     filter_changed = Signal()
+    rename_requested = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -290,6 +291,7 @@ class FileQueuePanel(QWidget):
         self._without_speakers: set[Path] = set()
         self._scheduled_speakers: set[Path] = set()
         self.confirm_removal: Callable[[list[Path]], bool] | None = None
+        self.rename_blocker: Callable[[Path], str] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 2, 0, 0)
@@ -303,11 +305,16 @@ class FileQueuePanel(QWidget):
         self._file_count = QLabel(objectName="subtext")
         heading.addWidget(self._file_count)
         layout.addLayout(heading)
+
+        self._filters_panel = QWidget()
+        filters_layout = QVBoxLayout(self._filters_panel)
+        filters_layout.setContentsMargins(0, 0, 0, 0)
+        filters_layout.setSpacing(8)
         self._search = QLineEdit()
         self._search.setPlaceholderText("Найти запись по имени")
         self._search.setClearButtonEnabled(True)
         self._search.setAccessibleName("Найти запись по имени")
-        layout.addWidget(self._search)
+        filters_layout.addWidget(self._search)
 
         filters = QHBoxLayout()
         self._all_check = QCheckBox("Отметить все")
@@ -320,7 +327,7 @@ class FileQueuePanel(QWidget):
         self._filter.setAccessibleName("Фильтр записей очереди")
         filters.addWidget(QLabel("Показать"))
         filters.addWidget(self._filter, stretch=1)
-        layout.addLayout(filters)
+        filters_layout.addLayout(filters)
         marks = QHBoxLayout()
         marks.addWidget(self._all_check)
         marks.addStretch()
@@ -328,35 +335,49 @@ class FileQueuePanel(QWidget):
         self._clear_marks.setText("Снять отметки")
         self._clear_marks.clicked.connect(lambda: self.set_checked_paths([]))
         marks.addWidget(self._clear_marks)
-        layout.addLayout(marks)
+        filters_layout.addLayout(marks)
+        layout.addWidget(self._filters_panel)
         self._notice_timer = QTimer(self)
         self._notice_timer.setSingleShot(True)
         self._notice_timer.timeout.connect(lambda: self._header.setText("Файлы"))
 
+        self._queue_body = QStackedWidget()
+        layout.addWidget(self._queue_body, stretch=1)
+
         self._drop_hint = QLabel(
-            '<div style="text-align: center; padding: 24px; color: #6c7086;">'
-            '<span style="font-size: 28px;">📂</span><br><br>'
-            '<b>Перетащите сюда</b><br>'
-            'видео или аудио файлы<br>'
-            '<span style="font-size: 11px; color: #585b70;">'
-            'MP4, MP3, WAV, MKV, AVI, FLAC, OGG...</span>'
-            '</div>'
+            "<b>Очередь пуста</b><br>Перетащите сюда видео или аудио"
         )
         self._drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._drop_hint.setWordWrap(True)
         self._drop_hint.setStyleSheet(
             "border: 2px dashed #45475a; border-radius: 10px; "
             "margin: 4px; padding: 16px; background-color: #181825;"
         )
-        layout.addWidget(self._drop_hint)
+        self._queue_body.addWidget(self._drop_hint)
+
+        self._no_matches = QWidget()
+        no_matches_layout = QVBoxLayout(self._no_matches)
+        no_matches_layout.addStretch()
+        no_matches_hint = QLabel("Ничего не найдено")
+        no_matches_layout.addWidget(no_matches_hint, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self._reset_filters_btn = QPushButton("Сбросить фильтры")
+        self._reset_filters_btn.clicked.connect(self._reset_filters)
+        no_matches_layout.addWidget(self._reset_filters_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+        no_matches_layout.addStretch()
+        self._queue_body.addWidget(self._no_matches)
 
         self._list = QListWidget()
         self._list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self._list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
-        self._list.setVisible(False)
         self._list.currentRowChanged.connect(self._on_selection_changed)
         self._list.itemClicked.connect(lambda item: self.row_activated.emit(self._list.row(item)))
         self._list.itemSelectionChanged.connect(self._on_selection_changed)
-        layout.addWidget(self._list, stretch=1)
+        self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._list.customContextMenuRequested.connect(self._open_recording_menu)
+        self._rename_shortcut = QShortcut(QKeySequence(Qt.Key.Key_F2), self._list)
+        self._rename_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._rename_shortcut.activated.connect(self._request_selected_rename)
+        self._queue_body.addWidget(self._list)
 
         # One fading overlay covers the appended rows, including a large batch.
         self._reveal = QWidget(self._list.viewport())
@@ -385,7 +406,9 @@ class FileQueuePanel(QWidget):
         self._priority_btn.clicked.connect(self._request_priority)
         layout.addWidget(self._priority_btn)
 
-        btn_row = QHBoxLayout()
+        self._actions_panel = QWidget()
+        btn_row = QHBoxLayout(self._actions_panel)
+        btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(8)
         self._prune_btn = QPushButton("Убрать готовые")
         self._prune_btn.setToolTip("Убрать готовые строки из очереди. Сохранённый текст откроется при повторном добавлении файла.")
@@ -396,6 +419,10 @@ class FileQueuePanel(QWidget):
         more.setAccessibleName("Другие действия с очередью")
         more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(more)
+        menu.setToolTipsVisible(True)
+        rename = menu.addAction("Переименовать файл…")
+        rename.triggered.connect(self._request_selected_rename)
+        menu.aboutToShow.connect(lambda: self._update_rename_action(rename, self._single_selected_path()))
         self._prune_marked = menu.addAction("Убрать отмеченные готовые")
         self._prune_marked.triggered.connect(lambda: self.prune_requested.emit(True))
         self._remove_btn = menu.addAction("Убрать выделенные из очереди")
@@ -404,7 +431,7 @@ class FileQueuePanel(QWidget):
         self._clear_btn.triggered.connect(self._on_clear)
         more.setMenu(menu)
         btn_row.addWidget(more)
-        layout.addLayout(btn_row)
+        layout.addWidget(self._actions_panel)
 
         self._init_probe()
         self._filter.currentIndexChanged.connect(self._filter_rows)
@@ -414,6 +441,7 @@ class FileQueuePanel(QWidget):
         self._all_check.clicked.connect(self._mark_visible)
         self.checked_changed.connect(self._sync_marks)
         self.files_changed.connect(self._filter_rows)
+        self._filter_rows()
 
     def _filter_rows(self, *_):
         query = self._search.text().casefold()
@@ -431,6 +459,17 @@ class FileQueuePanel(QWidget):
                 matches = not status or self._statuses[i] == status
             self._list.item(i).setHidden(query not in path.name.casefold() or not matches)
         self._sync_marks()
+        self._update_visibility()
+
+    def _clear_filter_values(self):
+        with QSignalBlocker(self._search), QSignalBlocker(self._filter):
+            self._search.clear()
+            self._filter.setCurrentIndex(0)
+
+    def _reset_filters(self):
+        self._clear_filter_values()
+        self._filter_rows()
+        self.filter_changed.emit()
 
     def _mark_visible(self):
         visible = {p for i, p in enumerate(self._files) if not self._list.item(i).isHidden()}
@@ -446,6 +485,7 @@ class FileQueuePanel(QWidget):
                 Qt.CheckState.Checked if marked == len(visible) else Qt.CheckState.PartiallyChecked)
         count = len(self.checked_paths())
         self._all_check.setText(f"Отмечено {count}" if count else "Отметить все")
+        self._all_check.setEnabled(bool(visible))
         self._clear_marks.setEnabled(bool(count))
         self._file_count.setText(f"Записей: {len(self._files)}")
 
@@ -587,6 +627,35 @@ class FileQueuePanel(QWidget):
         return longest, unknown
 
     # ----------------------------------------------------------------- helpers
+    def _single_selected_path(self) -> Path | None:
+        paths = [self._files[self._list.row(item)] for item in self._list.selectedItems() if not item.isHidden()]
+        return paths[0] if len(paths) == 1 else None
+
+    def _request_selected_rename(self):
+        path = self._single_selected_path()
+        if path is not None:
+            self.rename_requested.emit(path)
+
+    def _update_rename_action(self, action, path: Path | None):
+        reason = "Выберите одну запись"
+        if path is not None:
+            reason = self.rename_blocker(path) if self.rename_blocker else ""
+        action.setEnabled(not reason)
+        action.setToolTip(reason or "Переименовать исходный файл на диске (F2)")
+
+    def _open_recording_menu(self, point):
+        item = self._list.itemAt(point)
+        if item is None:
+            return
+        path = self._files[self._list.row(item)]
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        rename = menu.addAction("Переименовать файл…")
+        self._update_rename_action(rename, path)
+        rename.triggered.connect(lambda: self.rename_requested.emit(path))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self._list.viewport().mapToGlobal(point))
+
     def _on_selection_changed(self):
         # Qt can assign a current row on focus alone, before the user selects it.
         item = self._list.currentItem()
@@ -651,9 +720,16 @@ class FileQueuePanel(QWidget):
         return True
 
     def _update_visibility(self):
-        has_files = len(self._files) > 0
-        self._drop_hint.setVisible(not has_files)
-        self._list.setVisible(has_files)
+        has_files = bool(self._files)
+        self._filters_panel.setVisible(has_files)
+        self._actions_panel.setVisible(has_files)
+        if not has_files:
+            self._clear_filter_values()
+            self._queue_body.setCurrentWidget(self._drop_hint)
+        elif self.visible_paths():
+            self._queue_body.setCurrentWidget(self._list)
+        else:
+            self._queue_body.setCurrentWidget(self._no_matches)
 
     @property
     def files(self) -> list[Path]:
@@ -855,7 +931,6 @@ class FileQueuePanel(QWidget):
             self._reasons.pop(path, None)
         self._priority_candidates.difference_update(removed_paths)
         self._update_priority_button()
-        self._update_visibility()
         self.files_changed.emit()
         if checked_removed:
             self.checked_changed.emit()
@@ -880,6 +955,34 @@ class FileQueuePanel(QWidget):
         self._update_status(index, FileStatus.PENDING)
         self._enqueue_probe(index)
         self.files_changed.emit()
+
+    def replace_renamed_path(self, index: int, new: Path):
+        """Keep the existing row and its status after a disk rename."""
+        old = self._files[index]
+        self._files[index] = new
+        if self._selected_path == old:
+            self._selected_path = new
+        for data in (self._stage_labels, self._reasons):
+            if old in data:
+                data[new] = data.pop(old)
+        for paths in (self._priority_candidates, self._without_speakers, self._scheduled_speakers):
+            if old in paths:
+                paths.remove(old)
+                paths.add(new)
+        self._probe_queue = deque(path for path in self._probe_queue if path != old)
+        old_stamp, seconds = self._durations.pop(old, (None, 0.0))
+        new_stamp = _probe_stamp(new)
+        row = self._rows[index]
+        row._name.setText(new.name)
+        row.retry_check.setAccessibleName(f"Отметить запись: {new.name}")
+        self._list.item(index).setData(Qt.ItemDataRole.AccessibleTextRole, new.name)
+        if old_stamp and new_stamp and old_stamp[:4] == new_stamp[:4] and seconds > 0:
+            self._durations[new] = (new_stamp, seconds)
+        else:
+            row.set_duration(0)
+            self._enqueue_probe(index)
+        self._filter_rows()
+        self._update_priority_button()
 
     def _animate_append(self, progress: float):
         scrollbar = self._list.verticalScrollBar()

@@ -119,7 +119,7 @@ def main():
     install_action_logging(app)
     install_qt_message_handler()
     app.setApplicationName("Stenograff")
-    app.setApplicationVersion("1.7.0")
+    app.setApplicationVersion("1.7.1")
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_THEME)
     if APP_ICON.exists():
@@ -135,6 +135,11 @@ def main():
             "Не запускайте несколько копий: каждая занимает несколько ГБ "
             "памяти.",
         )
+        sys.exit(0)
+
+    if (ROOT / ".whisperstenograff-setup" / "uninstalling.json").exists():
+        from PySide6.QtWidgets import QMessageBox
+        QMessageBox.information(None, "Удаление Stenograff", "Сначала завершите удаление через настройки Windows.")
         sys.exit(0)
 
     splash = _make_splash()

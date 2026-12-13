@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
     QPushButton, QMessageBox, QLabel, QCheckBox, QFrame,
     QMenu, QToolButton, QProgressDialog,
-    QSplitter, QFileDialog, QSizePolicy, QStackedWidget, QTextEdit,
+    QSplitter, QFileDialog, QInputDialog, QLineEdit, QSizePolicy, QStackedWidget, QTextEdit,
 )
 
 from transcribe import TranscribeConfig, TranscribeResult, TranscribeEngine, overall_progress
@@ -34,6 +34,7 @@ from ui.queue_issue_panel import QueueIssuePanel
 from ui.record_options import RecordOptions
 from ui.version_viewer import RecordingVersionsDialog
 from ui.recording_metadata import load_recording, save_recording, recordings_dir, relocate_entry
+from ui.recording_rename import RecordingRenameError, rename_recording
 from ui.app_logging import log_ui_action
 from ui.settings_dialog import (
     SettingsDialog, CONFIG_PATH, DEFAULTS, normalize_cpu_threads,
@@ -215,6 +216,8 @@ class MainWindow(QMainWindow):
         self._file_queue.filter_changed.connect(self._on_filtered_scope)
         self._file_queue.priority_requested.connect(self._on_process_next)
         self._file_queue.confirm_removal = self._can_remove_queue_entries
+        self._file_queue.rename_blocker = self._rename_blocker
+        self._file_queue.rename_requested.connect(self._rename_queue_recording)
         self._file_queue.prune_requested.connect(self._prune_ready)
         self._result_editor.edited.connect(self._on_result_edited)
         self._result_editor.seek_requested.connect(self._audio.play_from)
@@ -262,7 +265,7 @@ class MainWindow(QMainWindow):
         files = self._file_queue.files
         return files.index(self._open_path) if self._open_path in files else -1
 
-    def _on_files_changed(self):
+    def _on_files_changed(self, *, persist: bool = True):
         files = self._file_queue.files
         added = set(files).difference(self._queue_entries)
         log_ui_action("queue.updated", queue_size=len(files))
@@ -316,7 +319,8 @@ class MainWindow(QMainWindow):
         if self._active_path is not None:
             self._active_index = files.index(self._active_path)
             self._progress_card.set_file(self._active_path.name, self._active_index, len(files))
-        self._save_queue()
+        if persist:
+            self._save_queue()
         self._update_start_btn()
         self._update_retry_btn()
         self._sync_intake()
@@ -1073,6 +1077,98 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Не удалось сохранить параметры записи: {exc}")
         self._file_estimates.pop(path, None)
         self._update_record_actions()
+
+    def _rename_blocker(self, path: Path) -> str:
+        if self._worker is not None or self._active_path is not None:
+            return "Поставьте очередь на паузу после текущего файла."
+        if self._batch_export is not None:
+            return "Дождитесь завершения экспорта очереди."
+        if self._queue_unsaved:
+            return "Сначала сохраните очередь."
+        if path not in self._queue_entries or not path.is_file():
+            return "Сначала укажите расположение исходного файла."
+        return ""
+
+    def _rename_queue_recording(self, old: Path):
+        if reason := self._rename_blocker(old):
+            self._toast(reason)
+            return
+        label = "Новое имя файла"
+        if old.suffix:
+            label += f" без расширения {old.suffix}"
+        new_name, accepted = QInputDialog.getText(
+            self, "Переименовать файл", label, QLineEdit.EchoMode.Normal, old.stem,
+        )
+        if not accepted or new_name == old.stem:
+            return
+        # A memory retry can start while the modal dialog is open.
+        if reason := self._rename_blocker(old):
+            self._toast(reason)
+            return
+        self._flush_workspace_note()
+        self._intake.flush_note()
+        self._remember_open_result()
+        is_open = self._open_path == old
+        if is_open:
+            self._audio.set_source(None)
+        index = self._file_queue.files.index(old)
+        entry = self._queue_entries[old]
+        try:
+            updated = rename_recording(
+                entry, new_name, list(self._queue_entries.values()),
+                known_source=self._result_sources.get(old),
+                edited=self._current_results.get(old) if old in self._dirty_paths else None,
+                checkpoint_config=self._build_config(old) if entry.align_checkpoint else None,
+            )
+        except (RecordingRenameError, OSError, ValueError) as exc:
+            if is_open:
+                self._audio.set_source(old)
+            QMessageBox.warning(self, "Не удалось переименовать файл", str(exc))
+            return
+        new = updated.path
+        if str(new) == str(old):
+            if is_open:
+                self._audio.set_source(old)
+            return
+        self._apply_recording_rename(old, new, updated, index)
+        self._toast("Файл переименован")
+        log_ui_action("queue.rename_recording", index=index)
+
+    def _apply_recording_rename(self, old: Path, new: Path, updated: queue_state.QueueEntry, index: int):
+        self._queue_entries.pop(old)
+        self._queue_entries[new] = updated
+        for data in (self._current_results, self._result_sources, self._editor_cells, self._metadata,
+                     self._metadata_stamps, self._file_estimates, self._speaker_stages,
+                     self._memory_deferrals, self._oom_baselines, self._admitted_plans):
+            if old in data:
+                data[new] = data.pop(old)
+        for paths in (self._run_paths, self._batch_text, self._batch_speakers, self._batch_labelled,
+                      self._lost_checkpoints, self._restored_paths):
+            if paths is not None and old in paths:
+                paths.remove(old)
+                paths.add(new)
+        self._dirty_paths.discard(old)
+        self._unindexed_speakers = [new if path == old else path for path in self._unindexed_speakers]
+        for attr in ("_priority_path", "_resume_first_path", "_memory_resume_candidate", "_force_once",
+                     "_deferred_active_path", "_intake_scope"):
+            if getattr(self, attr) == old:
+                setattr(self, attr, new)
+        if self._preview and self._preview[0] == old:
+            self._preview = (new, self._preview[1])
+        is_open = self._open_path == old
+        if is_open:
+            self._open_path = new
+            if self._shown_note[0] == old:
+                self._shown_note = (new, self._shown_note[1])
+        self._file_queue.replace_renamed_path(index, new)
+        if is_open:
+            self._audio.set_source(new)
+            if new in self._current_results or (self._preview and self._preview[0] == new):
+                self._result_editor.rename_source(new)
+                self._save_result_btn.setEnabled(updated.completion is None and self._preview is None)
+            else:
+                self._show_file_status(self._file_queue.statuses[index])
+        self._on_files_changed(persist=False)
 
     def _locate_recording(self):
         old = self._open_path
